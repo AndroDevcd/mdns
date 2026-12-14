@@ -1,0 +1,295 @@
+mod mdns;
+
+import ( std.io, std.net, std.system )
+
+/**
+ * The responder: holds this program's announced services and speaks for them (RFC 6762 section 8 and 6).
+ *
+ *     r := mdns.responder();                                      // the shared one, on the shared socket
+ *     r := new responder(mdns_socket.open(5353));                 // or your own
+ *     s := r.announce(new service("_http._tcp", 8080));          // probes, announces, then answers; comes back at once
+ *     r.remove(s);                                                // goodbye for one; r.close() for all
+ *
+ * ANNOUNCING (section 8): the service's unique records (SRV, TXT, A) are probed with three queries 250 ms apart, each
+ * carrying the proposed records in its authority section; a response in that time with a record of the same name and
+ * other data is a conflict, the instance is renamed "name (2)", "name (3)" ..., and probing starts over (a host name
+ * conflict renames the host "pi-2.local"). Then the records are announced twice, one second apart, with the cache-flush
+ * bit on the unique ones. `probe_wait` and `announce_wait` (milliseconds) and `probes` and `announcements` are the RFC's
+ * numbers; a test makes them small.
+ *
+ * ANSWERING (section 6): a query for the type's PTR, the instance's SRV or TXT, the host's A, or
+ * `_services._dns-sd._udp.local` gets a response with the matching records and the rest of the service as additionals.
+ * An answer the query already lists with at least half our TTL is left out (known-answer suppression, section 7.1).
+ * A query from a port other than 5353 is a legacy resolver (section 6.7): the answer goes to it alone, with its id,
+ * its question repeated and TTLs of at most 10 s. A question with the unicast-response bit is answered to the asker
+ * alone. Everything else goes to the group.
+ *
+ * Nothing here is delayed: the 20-120 ms random delay for shared records of section 6 is not done, nor the
+ * tie-breaking of simultaneous probes (section 8.2): two programs probing the same name at the same moment both rename.
+ */
+class responder {
+    private socket : mdns_socket;
+    private services : list<service> = new list<service>();
+    /** milliseconds between probes (250) and between announcements (1000) */
+    probe_wait : _int64 = 250;
+    announce_wait : _int64 = 1000;
+    /** how many probes (3) and announcements (2) */
+    probes : _int64 = 3;
+    announcements : _int64 = 2;
+    /** how many queries were answered */
+    answered_count : _int64 = 0;
+
+    responder(socket: mdns_socket) {
+        self->socket = socket;
+        socket.on_query { packet, from -> answer(packet, from); };
+        socket.on_response { packet, from -> heard_response(packet); };
+    }
+
+    /** the socket it speaks on */
+    def socket_of() : mdns_socket { return socket; }
+
+    /** the services announced (and being probed) now */
+    def announced() : list<service> {
+        all := new list<service>();
+        lock(self) { all.add_all(services); }
+        return all;
+    }
+
+    /** probe and announce `what` on a thread of its own; it is answered for once announced. Comes back at once. */
+    def announce(what: service) : service {
+        if(sizeof(what.name.data) == 0) { what.name = default_name(); }
+        if(io_strings.index_of(what.name, '.') >= 0) {
+            throw new illegal_argument_exception("mdns: the instance name `" + what.name + "` holds a dot, which std.net's DNS writer cannot carry in a label");
+        }
+        if(sizeof(what.name.data) > 63) { throw new illegal_argument_exception("mdns: an instance name is at most 63 bytes"); }
+        if(sizeof(what.host.data) == 0) { what.host = default_host(); }
+        what.host = mdns_names.in_local(what.host);
+        if(what.addresses.size() == 0) { what.addresses = default_addresses(); }
+        what.announced_by = self;
+        what.state = 1;
+        what.conflicted = false;
+        lock(self) { services.add(what); }
+        worker := new thread("mdns announce " + what.name, 1, responder_announce);
+        worker.start(new object[] { self, what });
+        return what;
+    }
+
+    /** probe and announce `what` here and now; comes back when it is announced (tests, and programs that want to wait) */
+    def announce_now(what: service) : service {
+        if(sizeof(what.name.data) == 0) { what.name = default_name(); }
+        if(sizeof(what.host.data) == 0) { what.host = default_host(); }
+        what.host = mdns_names.in_local(what.host);
+        if(what.addresses.size() == 0) { what.addresses = default_addresses(); }
+        what.announced_by = self;
+        what.state = 1;
+        lock(self) { services.add(what); }
+        run(what);
+        return what;
+    }
+
+    /** the goodbye for `what` (TTL 0), then it is forgotten */
+    def remove(what: service) {
+        found : bool = false;
+        lock(self) {
+            if(services.contains(what)) { services.remove(what); found = true; }
+        }
+        if(!found) { return; }
+        if(what.state == 2 && socket.is_open()) {
+            try { socket.respond(what.goodbye_records()); } catch(ignored: throwable) { }
+        }
+        what.state = 3;
+    }
+
+    /** the goodbye for every service; the socket stays open */
+    def close() {
+        foreach(one in announced()) { remove(one); }
+    }
+
+    // ---------------------------------------------------------------- probing and announcing (the thread)
+
+    /** (the thread) probe, rename on conflict, announce */
+    def run(what: service) {
+        while(what.state == 1 && socket.is_open()) {
+            what.conflicted = false;
+            probe(what);
+            if(what.state != 1) { return; }
+            if(what.conflicted) {
+                rename(what);
+                continue;
+            }
+            for(i : _int64 = 0; i < announcements && socket.is_open(); i++) {
+                if(i > 0) { thread.sleep(announce_wait); }
+                if(what.state != 1) { return; }
+                try { socket.respond(what.records(true)); } catch(ignored: throwable) { }
+            }
+            if(what.state == 1) { what.state = 2; }
+        }
+    }
+
+    private def probe(what: service) {
+        for(i : _int64 = 0; i < probes && what.state == 1 && socket.is_open(); i++) {
+            if(i > 0) { thread.sleep(probe_wait); }
+            if(what.conflicted) { return; }
+            query := new dns_message(0, false);
+            query.ask(mdns_names.unicast(new dns_question(what.fqdn(), dns_type.ANY)));
+            query.ask(mdns_names.unicast(new dns_question(what.host, dns_type.ANY)));
+            foreach(record in what.unique_records()) { query.authority_record(record); }
+            try { socket.send(query); } catch(ignored: throwable) { return; }
+        }
+        if(what.state == 1 && !what.conflicted) { thread.sleep(probe_wait); }
+    }
+
+    /** "Pi dashboard" -> "Pi dashboard (2)" -> "Pi dashboard (3)" ...; a host conflict: "pi.local" -> "pi-2.local" */
+    private def rename(what: service) {
+        what.renames++;
+        number : _int64 = what.renames + 1;
+        base_name : string = what.name;
+        open : _int64 = io_strings.last_index_of(base_name, '(');
+        if(what.renames > 1 && open > 1 && io_strings.ends_with(base_name, ")")) { base_name = io_strings.trim(io_strings.slice(base_name, 0, open)); }
+        what.name = base_name + " (" + number + ")";
+        if(what.host_conflicted) {
+            what.host_conflicted = false;
+            plain : string = what.host;
+            if(io_strings.ends_with(io_strings.to_lower(plain), ".local")) { plain = io_strings.slice(plain, 0, sizeof(plain.data) - 6); }
+            dash : _int64 = io_strings.last_index_of(plain, '-');
+            if(what.host_renames > 0 && dash > 0) { plain = io_strings.slice(plain, 0, dash); }
+            what.host_renames++;
+            what.host = plain + "-" + (what.host_renames + 1) + ".local";
+        }
+    }
+
+    /** a response while probing: a record of our name with other data is a conflict (section 8.1) */
+    private def heard_response(packet: dns_message) {
+        probing := new list<service>();
+        lock(self) { foreach(one in services) { if(one.state == 1) { probing.add(one); } } }
+        if(probing.size() == 0) { return; }
+        ours := new list<service>();
+        lock(self) { foreach(one in services) { if(one.state == 2) { ours.add(one); } } }
+        foreach(record in mdns_names.heard_records(packet)) {
+            if(record.ttl == 0) { continue; }
+            // a record this responder announced itself (another of our services, the same host) is not a conflict
+            mine_already : bool = false;
+            foreach(one in ours) { foreach(known in one.records(false)) { if(mdns_names.same_record(known, record)) { mine_already = true; } } }
+            if(mine_already) { continue; }
+            foreach(one in probing) {
+                foreach(mine in one.unique_records()) {
+                    if(record.type != mine.type || !mdns_names.same(record.name, mine.name)) { continue; }
+                    if(mdns_names.same_data(record, mine)) { continue; }
+                    one.conflicted = true;
+                    if(mine.type == dns_type.A || mine.type == dns_type.AAAA) { one.host_conflicted = true; }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- answering
+
+    /** a query came: the response, when we have anything to say */
+    def answer(query: dns_message, from: datagram) {
+        if(query.questions().size() == 0) { return; }
+        mine := new list<service>();
+        lock(self) { foreach(one in services) { if(one.state == 2) { mine.add(one); } } }
+        if(mine.size() == 0) { return; }
+
+        legacy : bool = from.port != mdns_names.PORT;
+        unicast : bool = legacy;
+        answers := new list<dns_record>();
+        extras := new list<dns_record>();
+        foreach(question in query.questions()) {
+            if(mdns_names.wants_unicast(question)) { unicast = true; }
+            answers_to(question, mine, answers, extras);
+        }
+        // known-answer suppression (section 7.1): what the asker already knows, with at least half our TTL, is left out
+        wanted := new list<dns_record>();
+        foreach(one in answers) {
+            known : bool = false;
+            foreach(theirs in query.answers()) {
+                if(mdns_names.same_record(one, theirs) && theirs.ttl * 2 >= one.ttl) { known = true; }
+            }
+            if(!known && !has(wanted, one)) { wanted.add(one); }
+        }
+        if(wanted.size() == 0) { return; }
+        response := new dns_message(legacy ? query.id() : 0, true);
+        if(legacy) {
+            foreach(question in query.questions()) { response.ask(new dns_question(mdns_names.plain(question.name), question.type)); }
+        }
+        foreach(one in wanted) {
+            if(legacy) { one.ttl = one.ttl > 10 ? 10 : one.ttl; one.klass = mdns_names.plain_class(one.klass); }
+            response.answer(one);
+        }
+        foreach(one in extras) {
+            if(has(wanted, one) || has(response.additional(), one)) { continue; }
+            if(legacy) { one.ttl = one.ttl > 10 ? 10 : one.ttl; one.klass = mdns_names.plain_class(one.klass); }
+            response.additional_record(one);
+        }
+        lock(self) { answered_count++; }
+        try {
+            if(unicast) { socket.respond(response, from.host, from.port); }
+            else { socket.respond(response); }
+        } catch(ignored: throwable) { }
+    }
+
+    /** the records of our services that answer `question`, and the additionals that go with them */
+    private def answers_to(question: dns_question, mine: list<service>, answers: list<dns_record>, extras: list<dns_record>) {
+        type : _int64 = question.type;
+        foreach(one in mine) {
+            records := one.records(true);
+            if(mdns_names.same(question.name, mdns_names.ALL_TYPES) && (type == dns_type.PTR || type == dns_type.ANY)) {
+                answers.add(dns_record.ptr(mdns_names.ALL_TYPES, one.ptr_ttl, one.type_name()));
+            }
+            if(mdns_names.same(question.name, one.type_name()) && (type == dns_type.PTR || type == dns_type.ANY)) {
+                answers.add(records.at(0));
+                extras.add(records.at(1));
+                extras.add(records.at(2));
+                extras.add_all(one.address_records(true));
+            }
+            if(mdns_names.same(question.name, one.fqdn())) {
+                if(type == dns_type.SRV || type == dns_type.ANY) { answers.add(records.at(1)); extras.add_all(one.address_records(true)); }
+                if(type == dns_type.TXT || type == dns_type.ANY) { answers.add(records.at(2)); }
+            }
+            if(mdns_names.same(question.name, one.host)) {
+                foreach(record in one.address_records(true)) {
+                    if(type == dns_type.ANY || type == record.type) { answers.add(record); }
+                }
+            }
+        }
+    }
+
+    private static def has(records: list<dns_record>, one: dns_record) : bool {
+        foreach(known in records) { if(mdns_names.same_record(known, one)) { return true; } }
+        return false;
+    }
+
+    // ---------------------------------------------------------------- this machine
+
+    /** the instance name a service gets when none is given: this machine's name */
+    static def default_name() : string {
+        machine : string = platform_info.host_name();
+        if(sizeof(machine.data) == 0) { return "Sharp service"; }
+        return machine;
+    }
+
+    /** "<machine>.local" */
+    static def default_host() : string {
+        return mdns_names.host_of_machine(platform_info.host_name());
+    }
+
+    /** this machine's version 4 addresses other than loopback; 127.0.0.1 when none can be found */
+    static def default_addresses() : list<ip_address> {
+        found := new list<ip_address>();
+        try {
+            foreach(text in dns.lookup(platform_info.host_name())) {
+                one := ip_address.parse(text);
+                if(!one.is_loopback()) { found.add(one); }
+            }
+        } catch(ignored: throwable) { }
+        if(found.size() == 0) { found.add(ip_address.loopback_v4()); }
+        return found;
+    }
+}
+
+/** (plumbing) the thread that probes and announces one service */
+def responder_announce(args: object[]) : int {
+    (args[0] as responder).run(args[1] as service);
+    return 0;
+}

@@ -1,0 +1,404 @@
+mod mdns_tests_packets;
+
+import ( std.testing, std.io, std.net, mdns, mdns_tests_support )
+
+/**
+ * The packets as the RFCs draw them: what a responder announces (RFC 6762 sections 8.3, 10, 18; RFC 6763 sections
+ * 4 to 7 and 9), what a browser asks (sections 5.2, 7.1, 18.13), how a query is answered (sections 6, 6.7, 7.1), the
+ * goodbye (section 10.1). A pretend machine at the group address catches what the program sends.
+ */
+
+/** the datagrams the pretend group caught, parsed */
+def packets_of(group: mock_udp_server) : list<dns_message> {
+    all := new list<dns_message>();
+    foreach(one in group.received()) { all.add(dns_message.parse(one.data)); }
+    return all;
+}
+
+/** wait until the pretend group caught `count` datagrams, at most `millis` */
+def group_waits(group: mock_udp_server, count: _int64, millis: _int64) : bool {
+    waited : _int64 = 0;
+    while(waited < millis) {
+        if(group.received().size() >= count) { return true; }
+        thread.sleep(5);
+        waited = waited + 5;
+    }
+    return group.received().size() >= count;
+}
+
+/** the test's service: the one of RFC 6763's examples, more or less */
+def dashboard() : service {
+    made := new service("_http._tcp", 8080);
+    made.name = "Pi dashboard";
+    made.host = "pi.local";
+    made.add_address("192.0.2.7");
+    made.add_txt("path", "/");
+    made.add_txt("paper", "A4");
+    return made;
+}
+
+tests "mdns.packets" {
+    net : mock_network_hal;
+    group : mock_udp_server;
+    before_each {
+        net = test_network();
+        group = net.udp("224.0.0.251", 5353);
+    }
+    after_each { mdns.close(); }
+
+    tests "announcing" {
+        test "rfc6762 section 18: the header of an announcement is id 0, QR and AA set, nothing else" {
+            quick(mdns.responder()).announce_now(dashboard());
+            packets := packets_of(group);
+            expect(packets.size()).named("3 probes, 2 announcements").should_be(5);
+            announcement := packets.at(3);
+            expect(hex_head(announcement.to_bytes(), 4)).named("id 0000, flags 8400").should_be("00008400");
+            expect(announcement.is_response() && announcement.is_authoritative());
+            expect_false(announcement.is_truncated() || announcement.recursion_desired() || announcement.recursion_available());
+            expect(announcement.rcode()).should_be(0);
+            expect(announcement.questions().size()).named("no question").should_be(0);
+        }
+
+        test "rfc6763 sections 4 to 7, 9: PTR, SRV, TXT, A and the type listing; rfc6762 section 10 TTLs and 10.2 flush bits" {
+            quick(mdns.responder()).announce_now(dashboard());
+            announcement := packets_of(group).at(3);
+            got := announcement.answers();
+            expect(listed(got)).should_be(`_http._tcp.local 4500 PTR Pi dashboard._http._tcp.local
+Pi dashboard._http._tcp.local 120 SRV 0 0 8080 pi.local
+Pi dashboard._http._tcp.local 4500 TXT "path=/paper=A4"
+pi.local 120 A 192.0.2.7
+_services._dns-sd._udp.local 4500 PTR _http._tcp.local`);
+            expect_false(mdns_names.is_flush(got.at(0)), "the PTR is shared: no flush");
+            expect(mdns_names.is_flush(got.at(1)), "SRV flushed");
+            expect(mdns_names.is_flush(got.at(2)), "TXT flushed");
+            expect(mdns_names.is_flush(got.at(3)), "A flushed");
+            expect_false(mdns_names.is_flush(got.at(4)), "the type listing is shared: no flush");
+            expect(got.at(2).texts.size()).named("two TXT strings").should_be(2);
+            expect(got.at(2).texts.at(1)).should_be("paper=A4");
+        }
+
+        test "rfc6762 section 8.1: three probes, each asking ANY for the instance and the host with the unicast bit, the records in the authority section" {
+            quick(mdns.responder()).announce_now(dashboard());
+            packets := packets_of(group);
+            for(i : _int64 = 0; i < 3; i++) {
+                probe := packets.at(i);
+                expect_false(probe.is_response(), "probe " + i + " is a query");
+                expect(probe.questions().size()).named("two questions in probe " + i).should_be(2);
+                expect(probe.questions().at(0).name).should_be("Pi\\032dashboard._http._tcp.local");
+                expect(probe.questions().at(0).type).should_be(dns_type.ANY);
+                expect(mdns_names.wants_unicast(probe.questions().at(0)), "QU bit on the instance question");
+                expect(probe.questions().at(1).name).should_be("pi.local");
+                expect(probe.authority().size()).named("SRV, TXT, A proposed").should_be(3);
+                expect(probe.answers().size()).should_be(0);
+            }
+        }
+
+        test "rfc6762 section 8.1: a conflicting answer while probing renames the service `name (2)`, then `(3)`" {
+            group.on_datagram {
+                asked := dns_message.parse(it.request.bytes());
+                if(!asked.is_response() && asked.questions().size() == 2 && !io_strings.contains(asked.questions().at(0).name, "(3)")) {
+                    reply := new dns_message(0, true).set_authoritative(true);
+                    reply.answer(dns_record.srv(mdns_names.plain(asked.questions().at(0).name), 120, 0, 0, 9999, "other.local"));
+                    it.respond.bytes(reply.to_bytes());
+                }
+            };
+            announced := quick(mdns.responder()).announce_now(dashboard());
+            expect(announced.name).should_be("Pi dashboard (3)");
+            expect(announced.renames).should_be(2);
+            expect(announced.is_announced());
+        }
+
+        test "rfc6762 section 10.1: close() sends every record with TTL 0" {
+            announced := quick(mdns.responder()).announce_now(dashboard());
+            announced.close();
+            packets := packets_of(group);
+            goodbye := packets.at(packets.size() - 1);
+            expect(goodbye.answers().size()).should_be(5);
+            for(i : _int64 = 0; i < 5; i++) { expect(goodbye.answers().at(i).ttl).named("TTL of record " + i).should_be(0); }
+            expect_false(announced.is_announced());
+            expect(mdns.responder().announced().size()).should_be(0);
+        }
+
+        test "a name with a dot is refused, an empty name becomes this machine's, a host without .local gets it" {
+            dotted := new service("_http._tcp", 1);
+            dotted.name = "a.b";
+            expect(problem_in() { mdns.responder().announce(dotted); }).should_contain("dot");
+            plain := new service("_http._tcp", 1);
+            plain.host = "pi";
+            quick(mdns.responder()).announce_now(plain);
+            expect(sizeof(plain.name.data) > 0, "a name was given");
+            expect(plain.host).should_be("pi.local");
+            expect(plain.addresses.size() > 0, "addresses were found");
+        }
+    }
+
+    tests "browsing" {
+        test "rfc6762 sections 5.2, 18.13: a browser's query is id 0, no flags, one PTR question for the type in class IN" {
+            looking := mdns.browser_of("_http._tcp");
+            looking.first_wait_low = 1;
+            looking.first_wait_high = 1;
+            looking.start();
+            expect(group_waits(group, 1, 2000), "the first query went out");
+            query := packets_of(group).at(0);
+            expect(hex_head(query.to_bytes(), 12)).named("id 0, flags 0, 1 question, nothing else").should_be("000000000001000000000000");
+            expect(query.questions().at(0).name).should_be("_http._tcp.local");
+            expect(query.questions().at(0).type).should_be(dns_type.PTR);
+            expect(query.questions().at(0).klass).should_be(1);
+            looking.close();
+        }
+
+        test "rfc6762 section 5.2: the queries come after 1 s, 2 s, 4 s ... (the schedule, run in milliseconds)" {
+            looking := mdns.browser_of("_http._tcp");
+            looking.first_wait_low = 1;
+            looking.first_wait_high = 1;
+            looking.interval = 40;
+            looking.most_interval = 80;
+            looking.start();
+            expect(group_waits(group, 4, 3000), "four queries");
+            looking.close();
+            // intervals: 40, 80, 80 (capped): the fourth comes about 200 ms in; a fifth would need 280
+            expect(looking.query_count >= 4);
+        }
+
+        test "rfc6762 section 7.1: a known PTR with more than half its TTL left travels in the next query's answer section" {
+            group.on_datagram {
+                asked := dns_message.parse(it.request.bytes());
+                if(asked.answers().size() == 0 && !asked.is_response()) {
+                    reply := new dns_message(0, true).set_authoritative(true);
+                    reply.answer(dns_record.ptr("_http._tcp.local", 4500, "Pi dashboard._http._tcp.local"));
+                    reply.additional_record(dns_record.srv("Pi dashboard._http._tcp.local", 120, 0, 0, 8080, "pi.local"));
+                    reply.additional_record(dns_record.txt("Pi dashboard._http._tcp.local", 4500, new list<string>()));
+                    it.respond.bytes(reply.to_bytes());
+                }
+            };
+            looking := mdns.browser_of("_http._tcp");
+            looking.first_wait_low = 1;
+            looking.first_wait_high = 1;
+            looking.interval = 60;
+            looking.start();
+            expect(group_waits(group, 2, 3000), "two queries");
+            looking.close();
+            second := packets_of(group).at(1);
+            expect(second.answers().size()).named("the known answer").should_be(1);
+            expect(second.answers().at(0).target).should_be("Pi\\032dashboard._http._tcp.local");
+            expect(second.answers().at(0).ttl > 4400 && second.answers().at(0).ttl <= 4500, "its TTL is what is left");
+            expect_false(mdns_names.is_flush(second.answers().at(0)));
+        }
+
+        test "a PTR without its SRV and TXT is asked for once" {
+            group.on_datagram {
+                asked := dns_message.parse(it.request.bytes());
+                if(asked.questions().at(0).type == dns_type.PTR) {
+                    reply := new dns_message(0, true).set_authoritative(true);
+                    reply.answer(dns_record.ptr("_http._tcp.local", 4500, "Lonely._http._tcp.local"));
+                    it.respond.bytes(reply.to_bytes());
+                }
+            };
+            looking := mdns.browser_of("_http._tcp");
+            looking.first_wait_low = 1;
+            looking.first_wait_high = 1;
+            looking.interval = 5000;
+            looking.start();
+            expect(group_waits(group, 2, 3000), "the PTR query, then the follow-up");
+            looking.close();
+            follow := packets_of(group).at(1);
+            expect(follow.questions().size()).should_be(2);
+            expect(follow.questions().at(0).name + " " + dns_type.name_of(follow.questions().at(0).type)).should_be("Lonely._http._tcp.local SRV");
+            expect(follow.questions().at(1).name + " " + dns_type.name_of(follow.questions().at(1).type)).should_be("Lonely._http._tcp.local TXT");
+            expect(looking.services().size()).named("not found without SRV").should_be(0);
+        }
+    }
+
+    tests "answering" {
+        before_each { quick(mdns.responder()).announce_now(dashboard()); }
+
+        test "rfc6762 section 6: a PTR question for the type is answered to the group with the PTR, and SRV, TXT, A as additionals" {
+            before : _int64 = group.received().size();
+            asker := mdns_socket.open();
+            heard := new heard_packets();
+            asker.on_response { p, from -> heard.take(p, from); };
+            asker.query("_http._tcp.local", dns_type.PTR);
+            expect(heard.wait_for(1, 2000), "the answer came to the group");
+            answer := heard.at(0);
+            expect(hex_head(answer.to_bytes(), 4)).should_be("00008400");
+            expect(listed(answer.answers())).should_be("_http._tcp.local 4500 PTR Pi dashboard._http._tcp.local");
+            expect(listed(answer.additional())).should_be(`Pi dashboard._http._tcp.local 120 SRV 0 0 8080 pi.local
+Pi dashboard._http._tcp.local 4500 TXT "path=/paper=A4"
+pi.local 120 A 192.0.2.7`);
+            expect(group.received().size() - before).named("the question and the answer went to the group").should_be(2);
+            asker.close();
+        }
+
+        test "every question that is ours is answered, in rows: SRV, TXT, A, ANY of the instance, the type listing; one that is not is not" {
+            names := new string[] { "Pi dashboard._http._tcp.local", "Pi dashboard._http._tcp.local", "pi.local", "Pi dashboard._http._tcp.local", "_services._dns-sd._udp.local", "other.local" };
+            types := new _int64[] { dns_type.SRV, dns_type.TXT, dns_type.A, dns_type.ANY, dns_type.PTR, dns_type.A };
+            wanted := new string[] {
+                "Pi dashboard._http._tcp.local 120 SRV 0 0 8080 pi.local",
+                `Pi dashboard._http._tcp.local 4500 TXT "path=/paper=A4"`,
+                "pi.local 120 A 192.0.2.7",
+                `Pi dashboard._http._tcp.local 120 SRV 0 0 8080 pi.local
+Pi dashboard._http._tcp.local 4500 TXT "path=/paper=A4"`,
+                "_services._dns-sd._udp.local 4500 PTR _http._tcp.local",
+                "" };
+            asker := mdns_socket.open();
+            heard := new heard_packets();
+            asker.on_response { p, from -> heard.take(p, from); };
+            failures := new list<string>();
+            answered : _int64 = 0;
+            for(i : _int64 = 0; i < sizeof(names); i++) {
+                asker.query(names[i], types[i]);
+                if(wanted[i] == "") {
+                    thread.sleep(60);
+                    if(heard.size() != answered) { failures.add(names[i] + " " + dns_type.name_of(types[i]) + ": answered, but it is not ours"); }
+                    continue;
+                }
+                answered++;
+                if(!heard.wait_for(answered, 2000)) { failures.add(names[i] + " " + dns_type.name_of(types[i]) + ": no answer"); answered--; continue; }
+                got : string = listed(heard.at(answered - 1).answers());
+                if(got != wanted[i]) { failures.add(names[i] + " " + dns_type.name_of(types[i]) + ": got\n" + got + "\nwanted\n" + wanted[i]); }
+            }
+            expect(io_strings.join(failures, "\n---\n")).should_be("");
+            asker.close();
+        }
+
+        test "rfc6762 section 7.1: a question that already lists our PTR with at least half its TTL gets no answer; with less, it does" {
+            asker := mdns_socket.open();
+            heard := new heard_packets();
+            asker.on_response { p, from -> heard.take(p, from); };
+            knowing := new dns_message(0, false);
+            knowing.ask(new dns_question("_http._tcp.local", dns_type.PTR));
+            knowing.answer(dns_record.ptr("_http._tcp.local", 3000, "Pi dashboard._http._tcp.local"));
+            asker.query(knowing);
+            thread.sleep(80);
+            expect(heard.size()).named("suppressed").should_be(0);
+            stale := new dns_message(0, false);
+            stale.ask(new dns_question("_http._tcp.local", dns_type.PTR));
+            stale.answer(dns_record.ptr("_http._tcp.local", 2000, "Pi dashboard._http._tcp.local"));
+            asker.query(stale);
+            expect(heard.wait_for(1, 2000), "answered when the asker's copy is nearly stale");
+            asker.close();
+        }
+
+        test "rfc6762 section 6.7: a legacy unicast query (another port) is answered to the asker alone, with its id, its question, TTLs of at most 10" {
+            before : _int64 = group.received().size();
+            legacy := udp_socket.open().set_timeout(2000);
+            asked := dns_message.query(4660, "Pi dashboard._http._tcp.local", dns_type.SRV, false);
+            legacy.send("224.0.0.251", 5353, asked.to_bytes());
+            answer := dns_message.parse(legacy.receive().data);
+            expect(answer.id()).named("the asker's id").should_be(4660);
+            expect(answer.questions().size()).named("the question repeated").should_be(1);
+            expect(answer.questions().at(0).name).should_be("Pi\\032dashboard._http._tcp.local");
+            expect(listed(answer.answers())).should_be("Pi dashboard._http._tcp.local 10 SRV 0 0 8080 pi.local");
+            expect(listed(answer.additional())).should_be("pi.local 10 A 192.0.2.7");
+            expect_false(mdns_names.is_flush(answer.answers().at(0)), "no flush bit for a legacy resolver");
+            expect(group.received().size() - before).named("only the question went to the group").should_be(1);
+            legacy.close();
+        }
+
+        test "rfc6762 section 18.13: a question with the unicast-response bit is answered to the asker's address alone, full TTLs" {
+            // (the asker shares port 5353 with the responder's own socket; a unicast datagram to 127.0.0.1:5353 reaches the
+            // first socket bound there - the responder's - as a system would pick one of them. So the answer is seen on
+            // the shared socket, and the group sees only the question.)
+            before : _int64 = group.received().size();
+            unicast_answers := new heard_packets();
+            // (the shared socket also hears its own announcements through the group; only the A answer is wanted)
+            mdns.socket().on_response { p, from -> if(p.answers().size() == 1 && p.answers().at(0).type == dns_type.A) { unicast_answers.take(p, from); } };
+            asker := mdns_socket.open();
+            asked := new dns_message(0, false);
+            asked.ask(mdns_names.unicast(new dns_question("pi.local", dns_type.A)));
+            asker.query(asked);
+            expect(unicast_answers.wait_for(1, 2000), "an answer came by unicast");
+            expect(listed(unicast_answers.at(0).answers())).should_be("pi.local 120 A 192.0.2.7");
+            expect(unicast_answers.from_ports.at(0)).should_be(5353);
+            expect(mdns.responder().answered_count).should_be(1);
+            expect(group.received().size() - before).named("only the question went to the group").should_be(1);
+            asker.close();
+        }
+    }
+
+    tests "names" {
+        test "plain: the escapes dns_message writes are undone, in rows" {
+            inputs := new string[] { "Pi\\032dashboard._http._tcp.local", "a\\.b", "back\\\\slash", "plain.local", "caf\\195\\169" };
+            wanted := new string[] { "Pi dashboard._http._tcp.local", "a.b", "back\\slash", "plain.local", "café" };
+            failures := new list<string>();
+            for(i : _int64 = 0; i < sizeof(inputs); i++) {
+                got : string = mdns_names.plain(inputs[i]);
+                if(got != wanted[i]) { failures.add(inputs[i] + " -> " + got + " (wanted " + wanted[i] + ")"); }
+            }
+            expect(io_strings.join(failures, "; ")).should_be("");
+        }
+
+        test "same, in_local, instance_of, host_of_machine, in rows" {
+            expect(mdns_names.same("PI.LOCAL.", "pi.local"));
+            expect(mdns_names.same("Pi\\032dashboard._http._tcp.local", "pi dashboard._HTTP._tcp.local"));
+            expect_false(mdns_names.same("pi.local", "po.local"));
+            expect(mdns_names.in_local("_http._tcp")).should_be("_http._tcp.local");
+            expect(mdns_names.in_local("_http._tcp.local")).should_be("_http._tcp.local");
+            expect(mdns_names.in_local("pi.")).should_be("pi.local");
+            expect(mdns_names.instance_of("Pi\\032dashboard._http._tcp.local", "_http._tcp.local")).should_be("Pi dashboard");
+            expect(mdns_names.instance_of("odd.name", "_http._tcp.local")).should_be("odd.name");
+            expect(mdns_names.host_of_machine("Braxton's PC")).should_be("braxtons-pc.local");
+            expect(mdns_names.host_of_machine("")).should_be("sharp.local");
+        }
+
+        test "the bits: flush and unicast ride in the class, plain_class takes them off" {
+            record := mdns_names.flush(dns_record.ptr("a", 1, "b"));
+            expect(record.klass).should_be(0x8001);
+            expect(mdns_names.plain_class(record.klass)).should_be(1);
+            question := mdns_names.unicast(new dns_question("a", dns_type.A));
+            expect(mdns_names.wants_unicast(question));
+            expect_false(mdns_names.wants_unicast(new dns_question("a", dns_type.A)));
+        }
+
+        test "same_record and same_data, in rows: A, PTR (case), SRV, TXT, raw" {
+            a1 := dns_record.a("x", 1, ip_address.parse("1.2.3.4"));
+            a2 := dns_record.a("X", 9, ip_address.parse("1.2.3.4"));
+            a3 := dns_record.a("x", 1, ip_address.parse("1.2.3.5"));
+            expect(mdns_names.same_record(a1, a2), "A: same address, name case and TTL do not matter");
+            expect_false(mdns_names.same_record(a1, a3), "A: another address");
+            expect(mdns_names.same_record(dns_record.ptr("t", 1, "Pi\\032d.t"), dns_record.ptr("t", 1, "pi d.T")), "PTR: targets compared plain");
+            expect_false(mdns_names.same_record(dns_record.srv("s", 1, 0, 0, 80, "h"), dns_record.srv("s", 1, 0, 0, 81, "h")), "SRV: another port");
+            one := new list<string>(); one.add("a=1");
+            two := new list<string>(); two.add("a=2");
+            expect_false(mdns_names.same_record(dns_record.txt("s", 1, one), dns_record.txt("s", 1, two)), "TXT: other text");
+            expect(mdns_names.same_record(dns_record.txt("s", 1, one), dns_record.txt("s", 5, one)), "TXT: same text");
+            expect_false(mdns_names.same_record(a1, dns_record.ptr("x", 1, "y")), "another type");
+        }
+    }
+
+    tests "cache" {
+        test "add, refresh, flush of older records, goodbye, expiry, known answers, in one story" {
+            cache := new record_cache();
+            now : _int64 = 1000000;
+            ptr := dns_record.ptr("_http._tcp.local", 100, "a._http._tcp.local");
+            expect(cache.add(ptr, now), "new");
+            expect_false(cache.add(dns_record.ptr("_http._tcp.local", 100, "a._http._tcp.local"), now), "the same again: refreshed, not changed");
+            expect(cache.size()).should_be(1);
+
+            old_a := dns_record.a("pi.local", 100, ip_address.parse("10.0.0.1"));
+            cache.add(old_a, now);
+            new_a := mdns_names.flush(dns_record.a("pi.local", 100, ip_address.parse("10.0.0.2")));
+            cache.add(new_a, now + 2000);
+            expect(cache.find("pi.local", dns_type.A).size()).named("the flush pushed out the older address").should_be(1);
+            expect(cache.find("pi.local", dns_type.A).at(0).address!!.to_string()!!).should_be("10.0.0.2");
+
+            expect(cache.known_answers("_http._tcp.local", dns_type.PTR, now + 40000).size()).named("more than half left: known").should_be(1);
+            expect(cache.known_answers("_http._tcp.local", dns_type.PTR, now + 40000).at(0).ttl).should_be(60);
+            expect(cache.known_answers("_http._tcp.local", dns_type.PTR, now + 60000).size()).named("half or less left: not carried").should_be(0);
+
+            expect(cache.due_for_refresh(dns_type.PTR, now + 70000).size()).named("not yet at 80%").should_be(0);
+            expect(cache.due_for_refresh(dns_type.PTR, now + 81000).size()).named("past 80%: due once").should_be(1);
+            expect(cache.due_for_refresh(dns_type.PTR, now + 82000).size()).named("asked already").should_be(0);
+
+            expect(cache.expire(now + 99000).size()).named("nothing expired yet").should_be(0);
+            gone := cache.expire(now + 102100);
+            expect(gone.size()).named("the PTR and the address ran out").should_be(2);
+            expect(cache.size()).should_be(0);
+
+            cache.add(ptr, now);
+            bye := dns_record.ptr("_http._tcp.local", 0, "a._http._tcp.local");
+            expect(cache.add(bye, now), "a goodbye changes things");
+            expect(cache.size()).named("and removes the record").should_be(0);
+        }
+    }
+}

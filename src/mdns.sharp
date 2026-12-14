@@ -1,0 +1,150 @@
+mod mdns;
+
+import ( std.io, std.net, std.time )
+
+/**
+ * Multicast DNS (RFC 6762) and DNS-based service discovery (RFC 6763): the way printers, Chromecasts and Raspberry
+ * Pis are found on a local network without a name server. Announce a service, find the services of a type, resolve
+ * a `name.local`.
+ *
+ *     mdns.announce("_http._tcp", 8080) { name("Pi dashboard"); txt("path", "/"); };   // until the program ends, or close()
+ *
+ *     foreach(s in mdns.browse("_http._tcp", 3)) { println(s.name + " " + s.host + ":" + s.port); }     // for 3 seconds
+ *
+ *     mdns.watch("_http._tcp") { s -> println("found " + s.name); }.on_gone { s -> println("gone " + s.name); };
+ *
+ *     address := mdns.resolve("pi.local");                       // an ip_address, or null when nothing answered in 2 s
+ *
+ * One socket on port 5353 is shared by everything here (opened on the first call; this machine's own mDNS responder,
+ * such as Windows' or Avahi, shares the port with it). A service is announced the way RFC 6762 section 8 says: probed
+ * three times 250 ms apart, renamed "name (2)" on a conflict, then announced twice, and answered for as long as the
+ * program runs; close() sends the goodbye packets (TTL 0). A browser asks for PTR records of the type, with the
+ * RFC's intervals (one second, doubling, at most an hour) and known-answer suppression, keeps what it hears in a
+ * cache that expires by TTL, and tells about found, updated and gone services.
+ *
+ * The lower layer is open: `mdns_socket` is the socket (the port of multicast-dns: query, respond, on_query,
+ * on_response, raw dns_message in and out), `responder` holds the announced services, `browser` the found ones,
+ * `record_cache` the records. `mdns.socket()` and `mdns.responder()` give the shared ones; `mdns_socket.open(port)`
+ * makes a separate one.
+ *
+ * Python's analogue is zeroconf (ServiceInfo, ServiceBrowser), Go's is grandcat/zeroconf and hashicorp/mdns,
+ * Java's is JmDNS; Node's is bonjour-service over multicast-dns. Everything here is static.
+ */
+@suppress("W1001")
+class mdns {
+    private static shared_socket : mdns_socket? = null;
+    private static shared_responder : mdns#responder? = null;
+    private static shared_resolver : resolver? = null;
+    private static watching : list<browser> = new list<browser>();
+    private static guard : list<string> = new list<string>();
+
+    /** the one socket on port 5353 everything here shares; opened the first time it is asked for */
+    static def socket() : mdns_socket {
+        lock(guard) {
+            if(shared_socket == null || !shared_socket!!.is_open()) { shared_socket = mdns_socket.open(); }
+            return shared_socket!!;
+        }
+    }
+
+    /** the responder that holds the announced services (its timings can be changed before the first announce) */
+    static def responder() : mdns#responder {
+        lock(guard) {
+            if(shared_responder == null) { shared_responder = new mdns#responder(socket()); }
+            return shared_responder!!;
+        }
+    }
+
+    private static def resolver_of_all() : resolver {
+        lock(guard) {
+            if(shared_resolver == null) { shared_resolver = new resolver(socket()); }
+            return shared_resolver!!;
+        }
+    }
+
+    /** announce a service of `type` ("_http._tcp") on `port`, named after this machine, with this machine's addresses */
+    static def announce(type: string, port: _int64) : service {
+        return announce(new service(type, port));
+    }
+
+    /**
+     * announce a service described by the block: inside it `name("Pi dashboard")`, `txt("path", "/")`, `host("pi.local")`,
+     * `address("192.168.1.20")`, `ttl(120)`, `priority(0)`, `weight(0)` describe the service
+     */
+    static def announce(type: string, port: _int64, block: ()()) : service {
+        made := new service(type, port);
+        service.building.add(made);
+        block();
+        service.building.pop_last();
+        return announce(made);
+    }
+
+    /** announce a service you made yourself (new service(type, port), its fields set) */
+    static def announce(what: service) : service {
+        responder().announce(what);
+        return what;
+    }
+
+    /** the services of `type` found in 3 seconds */
+    static def browse(type: string) : list<service> {
+        return browse(type, 3);
+    }
+
+    /** the services of `type` found in `seconds` seconds (a fraction is fine) */
+    static def browse(type: string, seconds: decimal) : list<service> {
+        looking := new browser(socket(), type).start();
+        thread.sleep(seconds * 1000);
+        found := looking.services();
+        looking.close();
+        return found;
+    }
+
+    /** the services of `type` found in `how_long` */
+    static def browse(type: string, how_long: duration) : list<service> {
+        return browse(type, how_long.to_millis() / 1000);
+    }
+
+    /** keep looking for services of `type`: `found` runs for each one; the browser that comes back takes on_updated, on_gone and close() */
+    static def watch(type: string, found: (service)()) : browser {
+        looking := new browser(socket(), type).on_found(found).start();
+        lock(guard) { watching.add(looking); }
+        return looking;
+    }
+
+    /** a browser of `type` that is not started yet: add its handlers, then start() it */
+    static def browser_of(type: string) : browser {
+        return new browser(socket(), type);
+    }
+
+    /** the version 4 address of `name` ("pi.local", or "pi") asked on the local network; null when nothing answered in 2 s */
+    static def resolve(name: string) : ip_address? {
+        return resolve(name, 2);
+    }
+
+    /** the same, waiting at most `seconds` */
+    static def resolve(name: string, seconds: decimal) : ip_address? {
+        return resolver_of_all().resolve(name, seconds * 1000);
+    }
+
+    /** every address of `name` that answered within `seconds` */
+    static def resolve_all(name: string, seconds: decimal) : list<ip_address> {
+        return resolver_of_all().resolve_all(name, seconds * 1000);
+    }
+
+    /** the goodbye for every announced service, every watch ended, the shared socket closed; the next call opens a fresh one */
+    static def close() {
+        watchers := new list<browser>();
+        lock(guard) {
+            watchers.add_all(watching);
+            watching.clear();
+        }
+        foreach(one in watchers) { one.close(); }
+        lock(guard) {
+            if(shared_responder != null) { shared_responder!!.close(); }
+            shared_responder = null;
+            if(shared_resolver != null) { shared_resolver!!.close(); }
+            shared_resolver = null;
+            if(shared_socket != null) { shared_socket!!.close(); }
+            shared_socket = null;
+        }
+    }
+}

@@ -1,0 +1,93 @@
+mod mdns;
+
+import ( std.io, std.net )
+
+/**
+ * Resolves a `name.local` to its address by asking the group for its A record and waiting for an answer
+ * (RFC 6762 section 5.1: a one-shot query).
+ *
+ *     where := new resolver(mdns.socket()).resolve("pi.local", 2000);    // an ip_address, or null after 2 s
+ *     mdns.resolve("pi.local")                                           // the same on the shared socket
+ *
+ * The question is sent as a plain multicast question (not unicast-response), so the answer comes to the group and
+ * reaches us even when another program shares our port. "pi" is asked as "pi.local". An address that was heard for
+ * the name in the last two seconds is given without asking again.
+ */
+class resolver {
+    private socket : mdns_socket;
+    private pending : list<lookup> = new list<lookup>();
+    private live : bool = true;
+
+    resolver(socket: mdns_socket) {
+        self->socket = socket;
+        socket.on_response { packet, from -> heard(packet); };
+    }
+
+    /** the first version 4 address of `name` to answer within `millis` milliseconds; null when none did */
+    def resolve(name: string, millis: decimal) : ip_address? {
+        all := resolve_all(name, millis, true);
+        if(all.size() == 0) { return null; }
+        return all.at(0);
+    }
+
+    /** every address (version 4 and 6) of `name` that answered within `millis` milliseconds */
+    def resolve_all(name: string, millis: decimal) : list<ip_address> {
+        return resolve_all(name, millis, false);
+    }
+
+    private def resolve_all(name: string, millis: decimal, first_only: bool) : list<ip_address> {
+        full : string = mdns_names.in_local(name);
+        slot := new lookup(full);
+        lock(self) { pending.add(slot); }
+        message := new dns_message(0, false);
+        message.ask(new dns_question(full, dns_type.A));
+        message.ask(new dns_question(full, dns_type.AAAA));
+        try { socket.send(message); } catch(ignored: throwable) { }
+        started : _int64 = utc_mills().value;
+        while(utc_mills().value - started < millis && live) {
+            if(first_only && slot.found.size() > 0) { break; }
+            thread.sleep(5);
+        }
+        lock(self) { pending.remove(slot); }
+        found := new list<ip_address>();
+        lock(slot) { found.add_all(slot.found); }
+        return found;
+    }
+
+    private def heard(packet: dns_message) {
+        waiting := new list<lookup>();
+        lock(self) { waiting.add_all(pending); }
+        if(waiting.size() == 0) { return; }
+        foreach(record in mdns_names.heard_records(packet)) {
+            if((record.type != dns_type.A && record.type != dns_type.AAAA) || record.address == null || record.ttl == 0) { continue; }
+            foreach(one in waiting) {
+                if(!mdns_names.same(record.name, one.name)) { continue; }
+                lock(one) {
+                    known : bool = false;
+                    foreach(had in one.found) { if(had.equals(record.address!!)) { known = true; } }
+                    if(!known) {
+                        // version 4 addresses first, in the order heard: the first is what resolve() answers
+                        if(!record.address!!.is_v4()) { one.found.add(record.address!!); }
+                        else {
+                            v4s : _int64 = 0;
+                            foreach(had in one.found) { if(had.is_v4()) { v4s++; } }
+                            one.found.insert(v4s, record.address!!);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    def close() { live = false; }
+}
+
+/** (plumbing) one name being resolved and the addresses heard for it */
+class lookup {
+    name : string;
+    found : list<ip_address> = new list<ip_address>();
+
+    lookup(name: string) {
+        self->name = name;
+    }
+}

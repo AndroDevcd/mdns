@@ -1,0 +1,149 @@
+mod mdns;
+
+import ( std.io, std.net )
+
+/**
+ * The records a browser heard, each with the moment it arrived, expiring by its TTL (RFC 6762 section 10). A record
+ * heard again is refreshed; one with the cache-flush bit pushes out the other records of its name and type that are
+ * older than a second (section 10.2); one with TTL 0 is a goodbye and is dropped. `known_answers` gives the records a
+ * query should carry so that the responders stay silent about them (section 7.1: those with more than half their TTL
+ * left).
+ */
+class record_cache {
+    private entries : list<cached_record> = new list<cached_record>();
+
+    /** keep `record` as heard at `now` (milliseconds); true when something changed (new, or different data) */
+    def add(record: dns_record, now: _int64) : bool {
+        lock(self) {
+            if(record.ttl == 0) {
+                return drop(record);
+            }
+            if(mdns_names.is_flush(record)) {
+                keep := new list<cached_record>();
+                foreach(one in entries) {
+                    stale : bool = one.record.type == record.type && mdns_names.same(one.record.name, record.name)
+                        && !mdns_names.same_data(one.record, record) && now - one.arrived > 1000;
+                    if(!stale) { keep.add(one); }
+                }
+                entries = keep;
+            }
+            foreach(one in entries) {
+                if(mdns_names.same_record(one.record, record)) {
+                    one.record = record;
+                    one.arrived = now;
+                    one.reasked = false;
+                    return false;
+                }
+            }
+            entries.add(new cached_record(record, now));
+            return true;
+        }
+    }
+
+    /** every record of the message that mDNS keeps (answers and additionals); true when something changed */
+    def add_all(message: dns_message, now: _int64) : bool {
+        changed : bool = false;
+        foreach(one in mdns_names.heard_records(message)) {
+            if(mdns_names.plain_class(one.klass) != dns_type.IN) { continue; }
+            if(add(one, now)) { changed = true; }
+        }
+        return changed;
+    }
+
+    /** forget `record` (same name, type and data); true when it was there */
+    private def drop(record: dns_record) : bool {
+        for(i : _int64 = 0; i < entries.size(); i++) {
+            if(mdns_names.same_record(entries.at(i).record, record)) { entries.remove_at(i); return true; }
+        }
+        return false;
+    }
+
+    /** the records whose TTL ran out at `now`, removed */
+    def expire(now: _int64) : list<dns_record> {
+        gone := new list<dns_record>();
+        lock(self) {
+            keep := new list<cached_record>();
+            foreach(one in entries) {
+                if(one.remaining(now) <= 0) { gone.add(one.record); } else { keep.add(one); }
+            }
+            entries = keep;
+        }
+        return gone;
+    }
+
+    /** the records of `name` and `type` (dns_type.ANY: every type) */
+    def find(name: string, type: _int64) : list<dns_record> {
+        found := new list<dns_record>();
+        lock(self) {
+            foreach(one in entries) {
+                if((type == dns_type.ANY || one.record.type == type) && mdns_names.same(one.record.name, name)) { found.add(one.record); }
+            }
+        }
+        return found;
+    }
+
+    /** every record kept now */
+    def all() : list<dns_record> {
+        found := new list<dns_record>();
+        lock(self) { foreach(one in entries) { found.add(one.record); } }
+        return found;
+    }
+
+    /** the records of `name` and `type` with more than half their TTL left, their TTL set to what is left: what a query carries */
+    def known_answers(name: string, type: _int64, now: _int64) : list<dns_record> {
+        found := new list<dns_record>();
+        lock(self) {
+            foreach(one in entries) {
+                if(one.record.type != type || !mdns_names.same(one.record.name, name)) { continue; }
+                left : _int64 = one.remaining(now);
+                if(left * 2 <= one.record.ttl) { continue; }
+                // (names read from the wire carry dns_message's escapes; written again they must be plain)
+                copy := dns_record.ptr(mdns_names.plain(one.record.name), left, mdns_names.plain(one.record.target));
+                copy.type = one.record.type;
+                copy.klass = mdns_names.plain_class(one.record.klass);
+                copy.address = one.record.address;
+                copy.priority = one.record.priority; copy.weight = one.record.weight; copy.port = one.record.port;
+                copy.texts = one.record.texts;
+                copy.rdata = one.record.rdata;
+                found.add(copy);
+            }
+        }
+        return found;
+    }
+
+    /** the records of `type` past 80% of their TTL that were not asked about again yet, marked as asked now (section 5.2: refresh before expiry) */
+    def due_for_refresh(type: _int64, now: _int64) : list<dns_record> {
+        due := new list<dns_record>();
+        lock(self) {
+            foreach(one in entries) {
+                if(one.record.type != type || one.reasked) { continue; }
+                age : _int64 = now - one.arrived;
+                if(age * 10 >= one.record.ttl * 1000 * 8) { one.reasked = true; due.add(one.record); }
+            }
+        }
+        return due;
+    }
+
+    /** how many records are kept */
+    def size() : _int64 { lock(self) { return entries.size(); } }
+
+    /** forget everything */
+    def clear() { lock(self) { entries.clear(); } }
+}
+
+/** one record in the cache: the record, when it arrived (milliseconds since 1970), whether its refresh query went out */
+class cached_record {
+    record : dns_record;
+    arrived : _int64;
+    reasked : bool = false;
+
+    cached_record(record: dns_record, arrived: _int64) {
+        self->record = record;
+        self->arrived = arrived;
+    }
+
+    /** seconds left of the TTL at `now`; 0 or less: expired */
+    def remaining(now: _int64) : _int64 {
+        return record.ttl - (now - arrived) / 1000;
+    }
+}

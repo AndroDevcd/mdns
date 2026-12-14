@@ -1,0 +1,252 @@
+mod mdns;
+
+import ( std.io, std.net )
+
+/**
+ * A browser looks for the services of one type and keeps what it finds (RFC 6762 section 5.2, RFC 6763 section 4).
+ *
+ *     looking := mdns.watch("_http._tcp") { s -> println("found " + s.name + " at " + s.host + ":" + s.port); };
+ *     looking.on_updated { s -> ... }.on_gone { s -> ... };
+ *     looking.services()                       // what it knows now
+ *     looking.close();
+ *
+ * It asks for the type's PTR records first after 20 to 120 ms, then after one second, then two, four ... up to an
+ * hour, each query carrying the PTR records it knows with more than half their TTL left (known-answer suppression).
+ * Everything it hears goes into a record_cache. A service is FOUND when its PTR and SRV records are known (name, host,
+ * port; the TXT keys and the addresses when they are known too), UPDATED when its TXT or addresses change later,
+ * GONE when its PTR or SRV record is withdrawn (TTL 0) or runs out. A PTR without the SRV and TXT behind it (a
+ * responder that did not add them as additionals) is asked for them once. A record past 80% of its TTL is asked for
+ * again before it expires.
+ *
+ * Handlers run on the socket's thread (what they throw is kept in the socket's warnings()). The type may be given
+ * as "_http._tcp" or "_http._tcp.local".
+ */
+class browser {
+    private socket : mdns_socket;
+    private type : string;
+    private type_name : string;
+    private cache : record_cache = new record_cache();
+    private known : list<service> = new list<service>();
+    private asked_for : list<string> = new list<string>();
+    private found_handlers : list<service_handler> = new list<service_handler>();
+    private updated_handlers : list<service_handler> = new list<service_handler>();
+    private gone_handlers : list<service_handler> = new list<service_handler>();
+    private live : bool = false;
+    private started : bool = false;
+    /** the first query goes out after a random wait between these two (milliseconds; RFC: 20 to 120) */
+    first_wait_low : _int64 = 20;
+    first_wait_high : _int64 = 120;
+    /** the wait after the first query (1000), doubled each time up to the most (3600000: an hour) */
+    interval : _int64 = 1000;
+    most_interval : _int64 = 3600000;
+    /** how many queries were sent */
+    query_count : _int64 = 0;
+
+    /** a browser of `type` on `socket`; add the handlers, then start() it (mdns.watch does both) */
+    browser(socket: mdns_socket, type: string) {
+        self->socket = socket;
+        self->type = type;
+        type_name = mdns_names.in_local(type);
+    }
+
+    /** the type looked for, as given */
+    def type_of() : string { return type; }
+
+    /** runs when a service is found (its PTR and SRV known) */
+    def on_found(handler: (service)()) : self { lock(self) { found_handlers.add(new service_handler(handler)); } return self; }
+
+    /** runs when a found service's TXT record or addresses change */
+    def on_updated(handler: (service)()) : self { lock(self) { updated_handlers.add(new service_handler(handler)); } return self; }
+
+    /** runs when a found service says goodbye or its records run out */
+    def on_gone(handler: (service)()) : self { lock(self) { gone_handlers.add(new service_handler(handler)); } return self; }
+
+    /** start asking and listening; comes back at once */
+    def start() : self {
+        if(started) { return self; }
+        started = true;
+        live = true;
+        socket.on_response { packet, from -> heard(packet); };
+        worker := new thread("mdns browse " + type, 1, browser_pump);
+        worker.start(new object[] { self });
+        return self;
+    }
+
+    /** the services found so far (a copy) */
+    def services() : list<service> {
+        all := new list<service>();
+        lock(self) { all.add_all(known); }
+        return all;
+    }
+
+    /** the records heard, for a look at the raw side */
+    def records() : record_cache { return cache; }
+
+    def is_open() : bool { return live; }
+
+    /** stop asking; what was found stays readable */
+    def close() { live = false; }
+
+    /** one query for the type's PTR records now, with the known answers */
+    def query_now() {
+        now : _int64 = utc_mills().value;
+        message := new dns_message(0, false);
+        message.ask(new dns_question(type_name, dns_type.PTR));
+        foreach(record in cache.known_answers(type_name, dns_type.PTR, now)) { message.answer(record); }
+        send(message);
+    }
+
+    private def send(message: dns_message) {
+        if(!socket.is_open()) { return; }
+        try { socket.send(message); lock(self) { query_count++; } } catch(ignored: throwable) { }
+    }
+
+    /** (the thread) the query schedule, the cache's expiry and refreshes */
+    def pump_loop() {
+        wait : _int64 = first_wait_low;
+        if(first_wait_high > first_wait_low) { wait = rand_int(first_wait_low, first_wait_high).value; }
+        next_query : _int64 = utc_mills().value + wait;
+        gap : _int64 = interval;
+        while(live && socket.is_open()) {
+            now : _int64 = utc_mills().value;
+            if(now >= next_query) {
+                query_now();
+                next_query = now + gap;
+                gap = gap * 2;
+                if(gap > most_interval) { gap = most_interval; }
+            }
+            if(cache.expire(now).size() > 0) { rebuild(); }
+            refresh(now);
+            thread.sleep(20);
+        }
+        live = false;
+    }
+
+    /** records past 80% of their TTL are asked for again (the PTRs by the type, the rest by their name) */
+    private def refresh(now: _int64) {
+        due := new list<dns_record>();
+        due.add_all(cache.due_for_refresh(dns_type.PTR, now));
+        due.add_all(cache.due_for_refresh(dns_type.SRV, now));
+        due.add_all(cache.due_for_refresh(dns_type.TXT, now));
+        due.add_all(cache.due_for_refresh(dns_type.A, now));
+        if(due.size() == 0) { return; }
+        message := new dns_message(0, false);
+        foreach(one in due) { message.ask(new dns_question(mdns_names.plain(one.name), one.type)); }
+        send(message);
+    }
+
+    /** a response came: into the cache, then the services are built again */
+    private def heard(packet: dns_message) {
+        if(!live) { return; }
+        now : _int64 = utc_mills().value;
+        if(!cache.add_all(packet, now)) { return; }
+        rebuild();
+    }
+
+    /** the services as the cache has them now; found / updated / gone against what was known */
+    private def rebuild() {
+        now : _int64 = utc_mills().value;
+        current := new list<service>();
+        missing := new list<string>();
+        foreach(pointer in cache.find(type_name, dns_type.PTR)) {
+            fqdn : string = mdns_names.plain(pointer.target);
+            srvs := cache.find(fqdn, dns_type.SRV);
+            txts := cache.find(fqdn, dns_type.TXT);
+            if(srvs.size() == 0 || txts.size() == 0) { missing.add(fqdn); }
+            if(srvs.size() == 0) { continue; }
+            // (the newest heard record is the last one; an older one may still be in the cache for a second: section 10.2)
+            srv := srvs.at(srvs.size() - 1);
+            made := new service(type, srv.port);
+            made.name = mdns_names.instance_of(fqdn, type_name);
+            made.host = mdns_names.plain(srv.target);
+            made.priority = srv.priority;
+            made.weight = srv.weight;
+            made.ttl = srv.ttl;
+            made.ptr_ttl = pointer.ttl;
+            made.last_heard = now;
+            if(txts.size() > 0) { made.set_txt_strings(txts.at(txts.size() - 1).texts); }
+            foreach(record in cache.find(made.host, dns_type.A)) { if(record.address != null) { made.addresses.add(record.address!!); } }
+            foreach(record in cache.find(made.host, dns_type.AAAA)) { if(record.address != null) { made.addresses.add(record.address!!); } }
+            current.add(made);
+        }
+
+        found := new list<service>();
+        updated := new list<service>();
+        gone := new list<service>();
+        lock(self) {
+            foreach(one in current) {
+                before : service? = find_known(one.key());
+                if(before == null) { found.add(one); }
+                else if(!same_details(before!!, one)) { updated.add(one); }
+            }
+            foreach(one in known) {
+                still : bool = false;
+                foreach(now_one in current) { if(now_one.key() == one.key()) { still = true; } }
+                if(!still) { gone.add(one); }
+            }
+            known = current;
+        }
+        foreach(one in found) { tell(found_handlers, one); }
+        foreach(one in updated) { tell(updated_handlers, one); }
+        foreach(one in gone) { tell(gone_handlers, one); }
+        ask_for_missing(missing);
+    }
+
+    private def find_known(key: string) : service? {
+        foreach(one in known) { if(one.key() == key) { return one; } }
+        return null;
+    }
+
+    private static def same_details(a: service, b: service) : bool {
+        if(a.port != b.port || !mdns_names.same(a.host, b.host) || a.priority != b.priority || a.weight != b.weight) { return false; }
+        if(a.txt_keys.size() != b.txt_keys.size() || a.addresses.size() != b.addresses.size()) { return false; }
+        for(i : _int64 = 0; i < a.txt_keys.size(); i++) {
+            if(a.txt_keys.at(i) != b.txt_keys.at(i) || a.txt_values.at(i) != b.txt_values.at(i)) { return false; }
+        }
+        for(i : _int64 = 0; i < a.addresses.size(); i++) { if(!a.addresses.at(i).equals(b.addresses.at(i))) { return false; } }
+        return true;
+    }
+
+    /** a PTR whose SRV or TXT did not come along: ask for them once */
+    private def ask_for_missing(names: list<string>) {
+        message := new dns_message(0, false);
+        count : _int64 = 0;
+        lock(self) {
+            foreach(fqdn in names) {
+                key : string = io_strings.to_lower(fqdn);
+                if(asked_for.contains(key)) { continue; }
+                asked_for.add(key);
+                message.ask(new dns_question(fqdn, dns_type.SRV));
+                message.ask(new dns_question(fqdn, dns_type.TXT));
+                count++;
+            }
+        }
+        if(count > 0) { send(message); }
+    }
+
+    private def tell(handlers: list<service_handler>, about: service) {
+        now := new list<service_handler>();
+        lock(self) { now.add_all(handlers); }
+        foreach(one in now) { one.call(about); }
+    }
+}
+
+/** (plumbing) one handler of services */
+class service_handler {
+    private run : (service)();
+
+    service_handler(run: (service)()) {
+        self->run = run;
+    }
+
+    def call(about: service) {
+        block := run;
+        block(about);
+    }
+}
+
+/** (plumbing) the thread of a browser */
+def browser_pump(args: object[]) : int {
+    (args[0] as browser).pump_loop();
+    return 0;
+}

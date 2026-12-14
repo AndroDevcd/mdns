@@ -1,0 +1,232 @@
+mod mdns;
+
+import ( std.io, std.net )
+
+/**
+ * One service on the local network: what mdns.announce says about this program's, what a browser found of
+ * another's. The fields are the words of DNS-SD (RFC 6763): an instance `name`, a `type` ("_http._tcp"), the
+ * `host` and `port` of its SRV record, the TXT record as key=value pairs, the addresses of the host.
+ *
+ *     s := mdns.announce("_http._tcp", 8080) { name("Pi dashboard"); txt("path", "/"); };
+ *     s.fqdn()                   // "Pi dashboard._http._tcp.local"
+ *     s.txt("path")              // "/", or null when the key is not there
+ *     s.close();                 // the goodbye packets; the responder forgets it
+ *
+ *     found := mdns.browse("_http._tcp", 3).at(0);
+ *     found.name + " at " + found.host + ":" + found.port + " " + found.address()
+ *
+ * The defaults of an announced service: the name is this machine's name, the host "<machine>.local", the
+ * addresses this machine's (version 4), TTL 120 s for the host records (SRV, A) and 4500 s for the PTR and TXT
+ * records, as RFC 6762 section 10 recommends. Set the fields before announcing, or use the words inside the block.
+ */
+class service {
+    /** the instance name, "Pi dashboard" (what a person sees; up to 63 bytes, no dot) */
+    name : string = "";
+    /** the service type, "_http._tcp" */
+    type : string;
+    /** the domain, always "local" here */
+    domain : string = "local";
+    /** the TCP or UDP port the service is on */
+    port : _int64;
+    /** the host of the SRV record, "pi.local" */
+    host : string = "";
+    /** the addresses of the host (version 4 and 6), as announced or as heard */
+    addresses : list<ip_address> = new list<ip_address>();
+    /** the SRV priority and weight (0 and 0 unless you have several servers) */
+    priority : _int64 = 0;
+    weight : _int64 = 0;
+    /** seconds the SRV and address records may be kept (120) */
+    ttl : _int64 = 120;
+    /** seconds the PTR and TXT records may be kept (4500: 75 minutes) */
+    ptr_ttl : _int64 = 4500;
+    /** the keys of the TXT record, in order (txt(key) gives a value) */
+    txt_keys : list<string> = new list<string>();
+    /** the values, one per key ("" for a key written without "=") */
+    txt_values : list<string> = new list<string>();
+    /** when heard by a browser: milliseconds since 1970 of the last record about it */
+    last_heard : _int64 = 0;
+
+    /** (for the responder) 0 made, 1 probing, 2 announced, 3 closed */
+    state : _int64 = 0;
+    /** (for the responder) a conflicting answer arrived while probing */
+    conflicted : bool = false;
+    /** (for the responder) how many times it was renamed for a conflict */
+    renames : _int64 = 0;
+    /** (for the responder) the conflict was about the host's address records */
+    host_conflicted : bool = false;
+    host_renames : _int64 = 0;
+    /** (for the responder) the responder it was announced by */
+    announced_by : responder? = null;
+
+    /** (for the block words) the services being described right now, innermost last */
+    static building : list<service> = new list<service>();
+
+    service(type: string, port: _int64) {
+        self->type = type;
+        self->port = port;
+    }
+
+    /** the full name: "Pi dashboard._http._tcp.local" */
+    def fqdn() : string { return name + "." + type_name(); }
+
+    /** the type with its domain: "_http._tcp.local" */
+    def type_name() : string { return type + "." + domain; }
+
+    /** the value of `key` in the TXT record; null when there is none */
+    def txt(key: string) : string? {
+        for(i : _int64 = 0; i < txt_keys.size(); i++) {
+            if(io_strings.equals_ignore_case(txt_keys.at(i), key)) { return txt_values.at(i); }
+        }
+        return null;
+    }
+
+    /** the value of `key`, or `fallback` */
+    def txt_or(key: string, fallback: string) : string {
+        return txt(key) ?: fallback;
+    }
+
+    /** put key=value into the TXT record (a key that is there gets the new value; keys are not case sensitive) */
+    def add_txt(key: string, value: string) : self {
+        for(i : _int64 = 0; i < txt_keys.size(); i++) {
+            if(io_strings.equals_ignore_case(txt_keys.at(i), key)) { txt_values.put(i, value); return self; }
+        }
+        txt_keys.add(key);
+        txt_values.add(value);
+        return self;
+    }
+
+    /** the TXT record's strings: "path=/", "version=2", a key alone when its value is "" */
+    def txt_strings() : list<string> {
+        made := new list<string>();
+        for(i : _int64 = 0; i < txt_keys.size(); i++) {
+            if(sizeof(txt_values.at(i).data) == 0) { made.add(txt_keys.at(i)); }
+            else { made.add(txt_keys.at(i) + "=" + txt_values.at(i)); }
+        }
+        return made;
+    }
+
+    /** the TXT record read: "path=/" -> path, "/" ; "bare" -> bare, "" (RFC 6763 section 6.4; the first "=" splits) */
+    def set_txt_strings(strings: list<string>) {
+        txt_keys = new list<string>();
+        txt_values = new list<string>();
+        foreach(one in strings) {
+            if(sizeof(one.data) == 0) { continue; }
+            at : _int64 = io_strings.index_of(one, '=');
+            if(at < 0) { add_txt(one, ""); }
+            else { add_txt(io_strings.slice(one, 0, at), io_strings.slice_from(one, at + 1)); }
+        }
+    }
+
+    /** add an address of the host (text: "192.168.1.20"); throws parse_exception for text that is none */
+    def add_address(text: string) : self {
+        one := ip_address.parse(text);
+        foreach(known in addresses) { if(known.equals(one)) { return self; } }
+        addresses.add(one);
+        return self;
+    }
+
+    /** the first address as text, "" when none is known */
+    def address() : string {
+        if(addresses.size() == 0) { return ""; }
+        return addresses.at(0).to_string()!!;
+    }
+
+    /** the first version 4 address as text, "" when none is known */
+    def address_v4() : string {
+        foreach(one in addresses) { if(one.is_v4()) { return one.to_string()!!; } }
+        return "";
+    }
+
+    /** is it announced right now (probing done, answering queries)? */
+    def is_announced() : bool { return state == 2; }
+
+    /** stop announcing it: the goodbye packets go out, the responder forgets it */
+    def close() {
+        if(announced_by != null) { announced_by!!.remove(self); }
+        state = 3;
+    }
+
+    /** the key the browser keeps it under: the full name in lower case */
+    def key() : string { return io_strings.to_lower(fqdn()); }
+
+    override def to_string() : string? {
+        return fqdn() + " -> " + host + ":" + port + (addresses.size() > 0 ? (" (" + address() + ")") : "");
+    }
+
+    // ---------------------------------------------------------------- the records (RFC 6763 sections 4 to 7)
+
+    /** PTR type -> instance, SRV, TXT, A/AAAA of the host, and the PTR that lists the type; `flush`: cache-flush on the unique ones */
+    def records(flush: bool) : list<dns_record> {
+        made := new list<dns_record>();
+        made.add(dns_record.ptr(type_name(), ptr_ttl, fqdn()));
+        srv := dns_record.srv(fqdn(), ttl, priority, weight, port, host);
+        text := dns_record.txt(fqdn(), ptr_ttl, txt_strings());
+        if(flush) { mdns_names.flush(srv); mdns_names.flush(text); }
+        made.add(srv);
+        made.add(text);
+        made.add_all(address_records(flush));
+        made.add(dns_record.ptr(mdns_names.ALL_TYPES, ptr_ttl, type_name()));
+        return made;
+    }
+
+    /** the A and AAAA records of the host */
+    def address_records(flush: bool) : list<dns_record> {
+        made := new list<dns_record>();
+        foreach(one in addresses) {
+            record : dns_record = one.is_v4() ? dns_record.a(host, ttl, one) : dns_record.aaaa(host, ttl, one);
+            if(flush) { mdns_names.flush(record); }
+            made.add(record);
+        }
+        return made;
+    }
+
+    /** the records that are this service's alone (what probing defends): SRV, TXT and the addresses */
+    def unique_records() : list<dns_record> {
+        made := new list<dns_record>();
+        made.add(dns_record.srv(fqdn(), ttl, priority, weight, port, host));
+        made.add(dns_record.txt(fqdn(), ptr_ttl, txt_strings()));
+        made.add_all(address_records(false));
+        return made;
+    }
+
+    /** every record with TTL 0: the goodbye (RFC 6762 section 10.1) */
+    def goodbye_records() : list<dns_record> {
+        all := records(false);
+        foreach(one in all) { one.ttl = 0; }
+        return all;
+    }
+
+    /** (for the block words) the service being described; throws outside a block */
+    static def describing(word: string) : service {
+        if(building.size() == 0) {
+            throw new illegal_state_exception("mdns: " + word + "(...) belongs inside mdns.announce(type, port) { ... }");
+        }
+        return building.last();
+    }
+}
+
+// -------------------------------------------------------------------- the words inside mdns.announce(type, port) { }
+
+/** the instance name people see: name("Pi dashboard") */
+def name(value: string) { service.describing("name").name = value; }
+
+/** the host name of the SRV record: host("pi.local") (the default is this machine's name) */
+def host(value: string) { service.describing("host").host = mdns_names.in_local(value); }
+
+/** one key=value of the TXT record: txt("path", "/") */
+def txt(key: string, value: string) { service.describing("txt").add_txt(key, value); }
+
+/** a key of the TXT record without a value: txt("secure") */
+def txt(key: string) { service.describing("txt").add_txt(key, ""); }
+
+/** an address of the host: address("192.168.1.20") (the default is every address of this machine) */
+def address(text: string) { service.describing("address").add_address(text); }
+
+/** seconds the SRV and address records may be kept (the default is 120) */
+def ttl(seconds: _int64) { service.describing("ttl").ttl = seconds; }
+
+/** the SRV priority (lower is tried first; the default is 0) */
+def priority(value: _int64) { service.describing("priority").priority = value; }
+
+/** the SRV weight among equal priorities (the default is 0) */
+def weight(value: _int64) { service.describing("weight").weight = value; }

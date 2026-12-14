@@ -1,0 +1,30 @@
+mod mdns_tests_real;
+
+import ( std.testing, std.io, std.net, mdns, mdns_tests_support )
+
+/**
+ * One test on this machine's real network: port 5353 shared with the machine's own responder, the group joined,
+ * a service announced and found by this program's own browser through the loopback of the multicast group. It is
+ * skipped, with the reason, where the machine does not allow it (no join, a firewall that drops 224.0.0.251).
+ */
+tests "mdns.real" {
+    test "announce and browse over the real group on this machine" {
+        opened : string = problem_in() { mdns.socket(); };
+        if(opened != "") { skip_test("port 5353 or the group 224.0.0.251 is not available here: " + opened); }
+        quick(mdns.responder());
+        mdns.announce("_sharp-mdns-test._tcp", 4242) { name("Sharp real test"); txt("suite", "mdns"); };
+        found := mdns.browse("_sharp-mdns-test._tcp", 1.5);
+        warnings := mdns.socket().warnings();
+        mdns.close();
+        if(found.size() == 0) {
+            skip_test("the group did not carry the packets back on this machine (a firewall, or no interface with multicast); warnings: " + io_strings.join(warnings, "; "));
+        }
+        mine : service? = null;
+        foreach(one in found) { if(one.name == "Sharp real test") { mine = one; } }
+        expect(mine != null, "our own service among " + found.size() + " found");
+        expect(mine!!.port).should_be(4242);
+        expect(mine!!.txt_or("suite", "?")).should_be("mdns");
+        expect(sizeof(mine!!.host.data) > 0 && mine!!.addresses.size() > 0, "host and address known: " + mine!!.to_string()!!);
+        note("found as", mine!!.to_string()!!);
+    }
+}

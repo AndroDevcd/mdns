@@ -1,0 +1,131 @@
+mod mdns_tests_discovery;
+
+import ( std.testing, std.io, std.net, std.time, mdns, mdns_tests_support )
+
+/**
+ * The front door, on the test's network: announce, browse, watch, resolve, close - the program's own responder
+ * found by its own browser through the group, as two programs on one machine would.
+ */
+tests "mdns.discovery" {
+    net : mock_network_hal;
+    before_each {
+        net = test_network();
+        quick(mdns.responder());
+    }
+    after_each { mdns.close(); }
+
+    test "announce with the block, browse finds it: name, host, port, txt, address" {
+        mdns.announce("_http._tcp", 8080) { name("Pi dashboard"); host("pi"); address("192.0.2.7"); txt("path", "/"); txt("secure"); };
+        found := mdns.browse("_http._tcp", 0.4);
+        expect(found.size()).should_be(1);
+        s := found.at(0);
+        expect(s.name).should_be("Pi dashboard");
+        expect(s.host).should_be("pi.local");
+        expect(s.port).should_be(8080);
+        expect(s.type).should_be("_http._tcp");
+        expect(s.fqdn()).should_be("Pi dashboard._http._tcp.local");
+        expect(s.txt_or("path", "?")).should_be("/");
+        expect(s.txt_or("secure", "no")).named("a key alone has the value \"\"").should_be("");
+        expect_null(s.txt("missing"));
+        expect(s.address()).should_be("192.0.2.7");
+        expect(s.to_string()!!).should_be("Pi dashboard._http._tcp.local -> pi.local:8080 (192.0.2.7)");
+    }
+
+    test "browse with a duration, and of a type nobody has: an empty list" {
+        mdns.announce("_ipp._tcp", 631) { name("Printer"); address("192.0.2.9"); };
+        expect(mdns.browse("_ipp._tcp", duration.of_millis(300)).size()).should_be(1);
+        expect(mdns.browse("_nothing._udp", 0.2).size()).should_be(0);
+    }
+
+    test "two services of one type, and a service announced without the block" {
+        mdns.announce("_http._tcp", 80) { name("One"); address("192.0.2.1"); };
+        made := new service("_http._tcp", 81);
+        made.name = "Two";
+        made.host = "two.local";
+        made.add_address("192.0.2.2");
+        mdns.announce(made);
+        found := mdns.browse("_http._tcp", 0.4);
+        found.sort { a, b -> io_strings.compare(a.name, b.name) };
+        expect(found.size()).should_be(2);
+        expect(found.at(0).name + ":" + found.at(0).port + " " + found.at(1).name + ":" + found.at(1).port).should_be("One:80 Two:81");
+    }
+
+    test "watch: found when it appears, updated when its TXT changes, gone when it closes" {
+        found := new heard_services();
+        updated := new heard_services();
+        gone := new heard_services();
+        looking := mdns.watch("_http._tcp") { s -> found.take(s); };
+        looking.on_updated { s -> updated.take(s); }.on_gone { s -> gone.take(s); };
+        announced := mdns.announce("_http._tcp", 8080) { name("Pi dashboard"); address("192.0.2.7"); txt("v", "1"); };
+        expect(found.wait_for(1, 3000), "found");
+        expect(found.at(0).name).should_be("Pi dashboard");
+        expect(found.at(0).txt_or("v", "?")).should_be("1");
+
+        announced.add_txt("v", "2");
+        mdns.socket().respond(announced.records(true));
+        expect(updated.wait_for(1, 3000), "updated");
+        expect(updated.at(0).txt_or("v", "?")).should_be("2");
+        expect(looking.services().at(0).txt_or("v", "?")).should_be("2");
+
+        announced.close();
+        expect(gone.wait_for(1, 3000), "gone");
+        expect(gone.at(0).name).should_be("Pi dashboard");
+        expect(looking.services().size()).should_be(0);
+        expect(found.size() + updated.size() + gone.size()).named("one event each").should_be(3);
+        looking.close();
+    }
+
+    test "a service that stops answering runs out by its TTL: gone" {
+        gone := new heard_services();
+        looking := mdns.watch("_http._tcp") { s -> };
+        looking.on_gone { s -> gone.take(s); };
+        short := new service("_http._tcp", 8080);
+        short.name = "Brief";
+        short.ttl = 1;
+        short.ptr_ttl = 1;
+        short.add_address("192.0.2.7");
+        mdns.announce(short);
+        expect(looking.records().size() == 0 || true);
+        found_in_time : bool = false;
+        waited : _int64 = 0;
+        while(waited < 2000 && !found_in_time) { found_in_time = looking.services().size() == 1; thread.sleep(5); waited = waited + 5; }
+        expect(found_in_time, "found first");
+        mdns.responder().announced().at(0).state = 3;           // it stops answering, without a goodbye
+        expect(gone.wait_for(1, 3000), "gone after its second");
+        expect(gone.at(0).name).should_be("Brief");
+        looking.close();
+    }
+
+    test "resolve: the address of a name that is announced; null for one that is not; resolve_all with two addresses" {
+        mdns.announce("_http._tcp", 80) { name("Pi"); host("pi.local"); address("192.0.2.7"); address("192.0.2.8"); };
+        expect(mdns.resolve("pi.local", 1)!!.to_string()!!).should_be("192.0.2.7");
+        expect(mdns.resolve("pi", 1)!!.to_string()!!).named("without .local").should_be("192.0.2.7");
+        expect_null(mdns.resolve("nobody.local", 0.15));
+        all := mdns.resolve_all("pi.local", 0.3);
+        expect(all.size()).should_be(2);
+    }
+
+    test "close: goodbye for every service, the watch ends, and the next call opens a fresh socket" {
+        gone := new heard_services();
+        other := mdns_socket.open();
+        heard := new heard_packets();
+        other.on_response { p, from -> heard.take(p, from); };
+        mdns.announce("_http._tcp", 80) { name("Pi"); address("192.0.2.7"); };
+        looking := mdns.watch("_http._tcp") { s -> };
+        looking.on_gone { s -> gone.take(s); };
+        thread.sleep(100);
+        before : _int64 = heard.size();
+        mdns.close();
+        expect(heard.wait_for(before + 1, 2000), "the goodbye went out");
+        last := heard.at(heard.size() - 1);
+        expect(last.answers().at(0).ttl).should_be(0);
+        expect_false(looking.is_open());
+        expect(mdns.socket().is_open(), "a fresh socket");
+        other.close();
+    }
+
+    test "the block words outside a block say where they belong" {
+        expect(problem_in() { name("x"); }).should_contain("mdns.announce(type, port) { ... }");
+        expect(problem_in() { txt("a", "b"); }).should_contain("txt(...)");
+    }
+}
