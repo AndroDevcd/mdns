@@ -1,0 +1,148 @@
+mod mdns;
+
+import ( std.io, std.net )
+
+/**
+ * The names and bits of mDNS on top of std.net's DNS messages (dns_message.sharp).
+ *
+ * NAMES. A service instance is "Pi dashboard._http._tcp.local": the instance label (any text up to 63 bytes), the
+ * type ("_http._tcp"), the domain ("local"). dns_message reads a label with a space or any byte outside printable
+ * ASCII as `\032` (decimal, as dig does) and a dot inside a label as `\.`; it writes labels as raw bytes. This class
+ * turns a name read from the wire back into plain text (`plain`) and compares names without regard to case
+ * (`same`). An instance name that holds a dot cannot be written by std.net's writer; it is refused at announce.
+ *
+ * THE BITS (RFC 6762 sections 18.12 and 18.13): the top bit of a record's class is the cache-flush bit (`flush`,
+ * `is_flush`), the top bit of a question's class asks for a unicast response (`unicast`, `wants_unicast`). Both ride in
+ * dns_record.klass / dns_question.klass; `plain_class` is the class without the bit (1: IN).
+ */
+class mdns_names {
+    /** 224.0.0.251, the mDNS group, and 5353, its port */
+    static const GROUP : string = "224.0.0.251";
+    static const PORT : _int64 = 5353;
+    /** the top bit of a class: cache-flush on a record, unicast-response on a question */
+    static const TOP_BIT : _int64 = 0x8000;
+    /** the name every service type is listed under (RFC 6763 section 9) */
+    static const ALL_TYPES : string = "_services._dns-sd._udp.local";
+
+    /** "Pi\032dashboard._http._tcp.local" as it was read -> "Pi dashboard._http._tcp.local" */
+    static def plain(name: string) : string {
+        if(io_strings.index_of(name, '\\') < 0) { return name; }
+        bytes : _int8[] = name.data!!;
+        out := new char_buffer();
+        i : _int64 = 0;
+        while(i < sizeof(bytes)) {
+            ch : _int64 = bytes[i] & 0xFF;
+            if(ch != '\\' || i + 1 >= sizeof(bytes)) { out.append_char(ch); i++; continue; }
+            next : _int64 = bytes[i + 1] & 0xFF;
+            if(next >= '0' && next <= '9' && i + 3 < sizeof(bytes)) {
+                value : _int64 = (next - '0') * 100 + ((bytes[i + 2] & 0xFF) - '0') * 10 + ((bytes[i + 3] & 0xFF) - '0');
+                out.append_char(value & 0xFF);
+                i = i + 4;
+                continue;
+            }
+            out.append_char(next);
+            i = i + 2;
+        }
+        return out.build();
+    }
+
+    /** are two names the same? (case does not matter, nor a final dot, nor how a label was escaped) */
+    static def same(a: string, b: string) : bool {
+        return dns_message.same_name(plain(a), plain(b));
+    }
+
+    /** "_http._tcp" -> "_http._tcp.local"; a name that already ends in ".local" stays */
+    static def in_local(name: string) : string {
+        text : string = name;
+        while(io_strings.ends_with(text, ".")) { text = io_strings.slice(text, 0, sizeof(text.data) - 1); }
+        if(io_strings.ends_with(io_strings.to_lower(text), ".local")) { return text; }
+        return text + ".local";
+    }
+
+    /** "Pi dashboard._http._tcp.local" without "._http._tcp.local" -> "Pi dashboard"; the name itself when it does not end so */
+    static def instance_of(fqdn: string, type_name: string) : string {
+        whole : string = plain(fqdn);
+        suffix : string = "." + plain(type_name);
+        if(sizeof(whole.data) <= sizeof(suffix.data)) { return whole; }
+        tail : string = io_strings.slice_from(whole, sizeof(whole.data) - sizeof(suffix.data));
+        if(!io_strings.equals_ignore_case(tail, suffix)) { return whole; }
+        return io_strings.slice(whole, 0, sizeof(whole.data) - sizeof(suffix.data));
+    }
+
+    /** the record with the cache-flush bit set (a unique record: SRV, TXT, A, AAAA) */
+    static def flush(record: dns_record) : dns_record {
+        record.klass = record.klass | TOP_BIT;
+        return record;
+    }
+
+    static def is_flush(record: dns_record) : bool { return (record.klass & TOP_BIT) != 0; }
+
+    /** the question with the unicast-response bit set: please answer me alone, not the group */
+    static def unicast(question: dns_question) : dns_question {
+        question.klass = question.klass | TOP_BIT;
+        return question;
+    }
+
+    static def wants_unicast(question: dns_question) : bool { return (question.klass & TOP_BIT) != 0; }
+
+    /** the class without its top bit: 1 for the internet */
+    static def plain_class(klass: _int64) : _int64 { return klass & 0x7FFF; }
+
+    /** does the record answer the question? (name, class, and type unless the question asks ANY) */
+    static def answers(record: dns_record, question: dns_question) : bool {
+        if(plain_class(record.klass) != plain_class(question.klass)) { return false; }
+        if(question.type != dns_type.ANY && question.type != record.type) { return false; }
+        return same(record.name, question.name);
+    }
+
+    /** the same name, type and class, and the same data (RFC 6762 section 6.1 compares records so) */
+    static def same_record(a: dns_record, b: dns_record) : bool {
+        if(a.type != b.type || plain_class(a.klass) != plain_class(b.klass) || !same(a.name, b.name)) { return false; }
+        return same_data(a, b);
+    }
+
+    /** the same data, by what the type holds (a built record has no rdata; a parsed one has) */
+    static def same_data(a: dns_record, b: dns_record) : bool {
+        if(a.type == dns_type.A || a.type == dns_type.AAAA) {
+            if(a.address == null || b.address == null) { return a.address == null && b.address == null; }
+            return a.address!!.equals(b.address!!);
+        }
+        if(a.type == dns_type.PTR || a.type == dns_type.NS || a.type == dns_type.CNAME) { return same(a.target, b.target); }
+        if(a.type == dns_type.SRV) {
+            return a.priority == b.priority && a.weight == b.weight && a.port == b.port && same(a.target, b.target);
+        }
+        if(a.type == dns_type.TXT) {
+            if(a.texts.size() != b.texts.size()) { return false; }
+            for(i : _int64 = 0; i < a.texts.size(); i++) { if(a.texts.at(i) != b.texts.at(i)) { return false; } }
+            return true;
+        }
+        if(sizeof(a.rdata) != sizeof(b.rdata)) { return false; }
+        for(i : _int64 = 0; i < sizeof(a.rdata); i++) { if(a.rdata[i] != b.rdata[i]) { return false; } }
+        return true;
+    }
+
+    /** the records of a message that mDNS looks at: answers and additionals (never the question's own authority probes) */
+    static def heard_records(message: dns_message) : list<dns_record> {
+        all := new list<dns_record>();
+        all.add_all(message.answers());
+        all.add_all(message.additional());
+        return all;
+    }
+
+    /** a host name from a machine's name: lower case, letters, digits and dashes only, ".local" at the end */
+    static def host_of_machine(machine: string) : string {
+        out := new char_buffer();
+        bytes : _int8[]? = machine.data;
+        if(bytes != null) {
+            for(i : _int64 = 0; i < sizeof(bytes!!); i++) {
+                ch : _int64 = bytes!![i] & 0xFF;
+                if(ch >= 'A' && ch <= 'Z') { ch = ch + 32; }
+                if((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') { out.append_char(ch); }
+                else if(ch == ' ' || ch == '_' || ch == '.') { out.append_char('-'); }
+            }
+        }
+        made : string = out.build();
+        if(sizeof(made.data) == 0) { made = "sharp"; }
+        return made + ".local";
+    }
+}

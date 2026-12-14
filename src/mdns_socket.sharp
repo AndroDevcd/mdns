@@ -1,0 +1,242 @@
+mod mdns;
+
+import ( std.io, std.net )
+
+/**
+ * The mDNS socket: a UDP socket on port 5353, shared with the machine's own responder, joined to 224.0.0.251, with
+ * a thread that reads every packet and hands it to the handlers. The port of multicast-dns (mafintosh, MIT):
+ *
+ *     dns := mdns_socket.open();                                  // 5353, the group joined, TTL 255, loopback on
+ *     dns.on_query { packet, from -> println("asked: " + packet.questions().at(0)); };
+ *     dns.on_response { packet, from -> foreach(r in packet.answers()) { println(r); } };
+ *     dns.query("brunhilde.local", dns_type.A);                   // one question, to the group
+ *     dns.respond(records);                                       // a response (QR and AA set) to the group
+ *     dns.close();
+ *
+ * `query` and `respond` have the shorthands multicast-dns has: a name and a type, a list of questions or records, or a
+ * whole dns_message. A response always carries the authoritative-answer flag, as RFC 6762 section 18.4 wants.
+ * `send(message, host, port)` sends anywhere (a unicast answer to a legacy resolver). A packet that is not a DNS
+ * message is counted in warnings(), never thrown.
+ *
+ * `mdns_socket.open(port)` binds another port (tests, a second instance). `mdns_socket.unicast(host, port)` is
+ * multicast-dns's `multicast: false`: no group is joined, and what is sent goes to `host` on this socket's own port -
+ * the socket talks to itself on 127.0.0.1, which is how multicast-dns's own tests run and how they run here.
+ *
+ * Handlers run on the socket's thread, one after the other; what one throws is kept in warnings() and the next packet
+ * is read. Everything is safe to call from any thread.
+ */
+class mdns_socket {
+    private wire : udp_socket;
+    private group_host : string;
+    private group_port : _int64;
+    private multicast : bool;
+    private queries : list<packet_handler> = new list<packet_handler>();
+    private responses : list<packet_handler> = new list<packet_handler>();
+    private packets : list<packet_handler> = new list<packet_handler>();
+    private warnings_seen : list<string> = new list<string>();
+    private live : bool = true;
+    private pump : thread? = null;
+    /** how many packets were received and read as DNS messages */
+    received_count : _int64 = 0;
+    /** how many were sent */
+    sent_count : _int64 = 0;
+
+    private mdns_socket(wire: udp_socket, group_host: string, group_port: _int64, multicast: bool) {
+        self->wire = wire;
+        self->group_host = group_host;
+        self->group_port = group_port;
+        self->multicast = multicast;
+    }
+
+    /** the socket of mDNS: port 5353 shared with other programs, joined to 224.0.0.251, TTL 255, loopback on. Throws socket_exception. */
+    static def open() : mdns_socket {
+        return open(mdns_names.PORT);
+    }
+
+    /** the same on another port (0: any free one) */
+    static def open(port: _int64) : mdns_socket {
+        wire := udp_socket.bind_shared(port);
+        try {
+            wire.join_multicast(mdns_names.GROUP);
+            wire.set_multicast_ttl(255);
+            wire.set_multicast_loop(true);
+        } catch(problem: socket_exception) {
+            wire.close();
+            throw problem;
+        }
+        made := new mdns_socket(wire, mdns_names.GROUP, wire.port(), true);
+        made.start();
+        return made;
+    }
+
+    /** no multicast: a socket on `port` (0: any free one) whose query() and respond() go to `host` on that same port */
+    static def unicast(host: string, port: _int64) : mdns_socket {
+        wire := udp_socket.bind_shared(port);
+        made := new mdns_socket(wire, host, wire.port(), false);
+        made.start();
+        return made;
+    }
+
+    private def start() {
+        wire.set_timeout(250);
+        reader := new thread("mdns socket " + wire.port(), 1, mdns_socket_pump);
+        pump = reader;
+        reader.start(new object[] { self });
+    }
+
+    /** the port this socket has */
+    def port() : _int64 { return wire.port(); }
+
+    /** where query() and respond() go: "224.0.0.251" (or the host of a unicast socket) */
+    def group() : string { return group_host; }
+
+    def is_open() : bool { return live; }
+    def is_multicast() : bool { return multicast; }
+
+    /** how many routers a datagram may cross (255 at open) */
+    def multicast_ttl(hops: _int64) : self { wire.set_multicast_ttl(hops); return self; }
+
+    /** whether this socket hears what it sends itself (on at open) */
+    def loopback(on: bool) : self { wire.set_multicast_loop(on); return self; }
+
+    /** runs for every query packet: `{ packet, from -> ... }` (a dns_message and the datagram it came in) */
+    def on_query(handler: (dns_message, datagram)()) : self {
+        lock(self) { queries.add(new packet_handler(handler)); }
+        return self;
+    }
+
+    /** runs for every response packet - also the ones nobody here asked for, as mDNS is */
+    def on_response(handler: (dns_message, datagram)()) : self {
+        lock(self) { responses.add(new packet_handler(handler)); }
+        return self;
+    }
+
+    /** runs for every packet, query or response */
+    def on_packet(handler: (dns_message, datagram)()) : self {
+        lock(self) { packets.add(new packet_handler(handler)); }
+        return self;
+    }
+
+    /** forget every handler (a browser or responder that closes) */
+    def clear_handlers() {
+        lock(self) { queries.clear(); responses.clear(); packets.clear(); }
+    }
+
+    // ---------------------------------------------------------------- sending
+
+    /** the message to the group (or the unicast host); the bytes sent */
+    def send(message: dns_message) : _int64 {
+        return send(message, group_host, group_port);
+    }
+
+    /** the message to `port` of `host` */
+    def send(message: dns_message, host: string, port: _int64) : _int64 {
+        if(!live) { throw new socket_exception("the mdns socket is closed"); }
+        sent : _int64 = wire.send(host, port, message.to_bytes());
+        lock(self) { sent_count++; }
+        return sent;
+    }
+
+    /** a query with one question: `name` of `type` (dns_type.A, PTR, SRV, TXT, ANY ...) */
+    def query(name: string, type: _int64) : _int64 {
+        asked := new list<dns_question>();
+        asked.add(new dns_question(name, type));
+        return query(asked);
+    }
+
+    /** a query for ANY record of `name` */
+    def query(name: string) : _int64 { return query(name, dns_type.ANY); }
+
+    /** a query with these questions */
+    def query(questions: list<dns_question>) : _int64 {
+        message := new dns_message(0, false);
+        foreach(one in questions) { message.ask(one); }
+        return query(message);
+    }
+
+    /** a query message as it stands (id 0 and no flags are what mDNS sends; a legacy query keeps what you set) */
+    def query(message: dns_message) : _int64 { return send(message); }
+
+    /** a response with these answers, QR and AA set, to the group */
+    def respond(answers: list<dns_record>) : _int64 {
+        message := new dns_message(0, true);
+        foreach(one in answers) { message.answer(one); }
+        return respond(message);
+    }
+
+    /** a response message as it stands, with AA set (multicast-dns sets it on every response) */
+    def respond(message: dns_message) : _int64 {
+        message.set_authoritative(true);
+        return send(message);
+    }
+
+    /** a response to one asker (a legacy unicast query, or a question with the unicast-response bit) */
+    def respond(message: dns_message, host: string, port: _int64) : _int64 {
+        message.set_authoritative(true);
+        return send(message, host, port);
+    }
+
+    /** what went wrong on the way in: packets that were not DNS messages, handlers that threw */
+    def warnings() : list<string> {
+        all := new list<string>();
+        lock(self) { all.add_all(warnings_seen); }
+        return all;
+    }
+
+    /** the socket closed and its thread ended; nothing is sent after this */
+    def close() {
+        if(!live) { return; }
+        live = false;
+        if(multicast) {
+            try { wire.leave_multicast(group_host); } catch(ignored: throwable) { }
+        }
+        wire.close();
+    }
+
+    /** (the thread) read until closed */
+    def pump_loop() {
+        while(live) {
+            got : datagram? = null;
+            try { got = wire.receive(); }
+            catch(waited: socket_timeout) { continue; }
+            catch(broken: socket_exception) { if(!live) { break; } thread.sleep(5); continue; }
+            if(got == null) { continue; }
+            message : dns_message? = null;
+            try { message = dns_message.parse(got!!.data); }
+            catch(bad: dns_exception) { lock(self) { warnings_seen.add("a packet from " + got!!.host + " was not a DNS message: " + bad.get_message()); } continue; }
+            lock(self) { received_count++; }
+            dispatch(packets, message!!, got!!);
+            if(message!!.is_response()) { dispatch(responses, message!!, got!!); }
+            else { dispatch(queries, message!!, got!!); }
+        }
+    }
+
+    private def dispatch(handlers: list<packet_handler>, message: dns_message, from: datagram) {
+        now := new list<packet_handler>();
+        lock(self) { now.add_all(handlers); }
+        foreach(one in now) {
+            try { one.call(message, from); }
+            catch(thrown: throwable) { lock(self) { warnings_seen.add("a handler threw: " + thrown.get_message()); } }
+        }
+    }
+}
+
+/** (plumbing) one handler of packets */
+class packet_handler {
+    private run : (dns_message, datagram)();
+
+    packet_handler(run: (dns_message, datagram)()) {
+        self->run = run;
+    }
+
+    def call(message: dns_message, from: datagram) {
+        block := run;
+        block(message, from);
+    }
+}
+
+/** (plumbing) the thread of an mdns_socket */
+def mdns_socket_pump(args: object[]) : int {
+    (args[0] as mdns_socket).pump_loop();
+    return 0;
+}

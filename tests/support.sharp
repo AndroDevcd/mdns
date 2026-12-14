@@ -1,0 +1,112 @@
+mod mdns_tests_support;
+
+import ( std.io, std.net, mdns )
+
+/**
+ * What the tests share: a place that collects the packets a socket hears, a wait with a limit, and the bytes of a
+ * message written out as hex (so a packet can be compared with the RFC's picture of it).
+ */
+
+/** the packets one handler heard, in order */
+class heard_packets {
+    messages : list<dns_message> = new list<dns_message>();
+    from_hosts : list<string> = new list<string>();
+    from_ports : list<_int64> = new list<_int64>();
+
+    def take(message: dns_message, from: datagram) {
+        lock(self) {
+            messages.add(message);
+            from_hosts.add(from.host);
+            from_ports.add(from.port);
+        }
+    }
+
+    def size() : _int64 { lock(self) { return messages.size(); } }
+    def at(index: _int64) : dns_message { lock(self) { return messages.at(index); } }
+
+    /** wait until `count` packets came, at most `millis`; true when they did */
+    def wait_for(count: _int64, millis: _int64) : bool {
+        waited : _int64 = 0;
+        while(waited < millis) {
+            if(size() >= count) { return true; }
+            thread.sleep(5);
+            waited = waited + 5;
+        }
+        return size() >= count;
+    }
+}
+
+/** the services one handler was told about, in order */
+class heard_services {
+    all : list<service> = new list<service>();
+
+    def take(one: service) { lock(self) { all.add(one); } }
+    def size() : _int64 { lock(self) { return all.size(); } }
+    def at(index: _int64) : service { lock(self) { return all.at(index); } }
+
+    def wait_for(count: _int64, millis: _int64) : bool {
+        waited : _int64 = 0;
+        while(waited < millis) {
+            if(size() >= count) { return true; }
+            thread.sleep(5);
+            waited = waited + 5;
+        }
+        return size() >= count;
+    }
+
+    def names() : string {
+        out := new char_buffer();
+        lock(self) {
+            for(i : _int64 = 0; i < all.size(); i++) { if(i > 0) { out.append(", "); } out.append(all.at(i).name); }
+        }
+        return out.build();
+    }
+}
+
+/** a message as hex, two digits per byte, no spaces */
+def hex_of(bytes: _int8[]) : string {
+    digits : string = "0123456789abcdef";
+    out := new char_buffer();
+    for(i : _int64 = 0; i < sizeof(bytes); i++) {
+        value : _int64 = bytes[i] & 0xFF;
+        out.append_char(digits.data!![value >> 4]).append_char(digits.data!![value & 0xF]);
+    }
+    return out.build();
+}
+
+/** the first `count` bytes of a message as hex */
+def hex_head(bytes: _int8[], count: _int64) : string {
+    if(count > sizeof(bytes)) { count = sizeof(bytes); }
+    head := new _int8[count];
+    for(i : _int64 = 0; i < count; i++) { head[i] = bytes[i]; }
+    return hex_of(head);
+}
+
+/** the records of a message as one text, one record per line, the way dns_record writes itself, names made plain */
+def listed(records: list<dns_record>) : string {
+    out := new char_buffer();
+    for(i : _int64 = 0; i < records.size(); i++) {
+        if(i > 0) { out.append("\n"); }
+        out.append(mdns_names.plain(records.at(i).to_string()!!));
+    }
+    return out.build();
+}
+
+/** the first record of `type` in the list, or null */
+def first_of(records: list<dns_record>, type: _int64) : dns_record? {
+    foreach(one in records) { if(one.type == type) { return one; } }
+    return null;
+}
+
+/** a responder with its waits made short, so a test's announce is done in milliseconds */
+def quick(r: responder) : responder {
+    r.probe_wait = 2;
+    r.announce_wait = 2;
+    return r;
+}
+
+/** the message of the exception the block throws; "" when it throws none */
+def problem_in(body: ()()) : string {
+    try { body(); } catch(thrown: throwable) { return thrown.get_message(); }
+    return "";
+}

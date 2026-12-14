@@ -1,0 +1,4 @@
+mod mdns_tests;
+
+/** the tests of the package: mdns.socket (multicast-dns's own tests), mdns.packets (the RFCs as bytes), mdns.discovery, mdns.real */
+tests "mdns" { }

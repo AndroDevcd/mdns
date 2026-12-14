@@ -1,0 +1,207 @@
+mod mdns_tests_socket;
+
+import ( std.testing, std.io, std.net, mdns, mdns_tests_support )
+
+/**
+ * mdns_socket: multicast-dns's own test.js (ip 127.0.0.1, multicast off, a free port: the socket talks to itself),
+ * on the test's network. Then the multicast side the Node tests leave commented out, on the test's group.
+ */
+tests "mdns.socket" {
+    tests "multicast_dns_tests" {
+        net : mock_network_hal;
+        dns : mdns_socket;
+        asked : heard_packets;
+        answered : heard_packets;
+        before_each {
+            net = test_network();
+            dns = mdns_socket.unicast("127.0.0.1", 0);
+            asked = new heard_packets();
+            answered = new heard_packets();
+            dns.on_query { packet, from -> asked.take(packet, from); };
+            dns.on_response { packet, from -> answered.take(packet, from); };
+        }
+        after_each { dns.close(); }
+
+        test "works: a query is heard as a query, and the socket closes" {
+            dns.query("hello-world");
+            expect(asked.wait_for(1, 2000), "the query came back");
+            expect_false(asked.at(0).is_response());
+            dns.close();
+            expect_false(dns.is_open());
+        }
+
+        test "the question of a query: name, type and class, for every type (ANY query, A, AAAA, SRV, TXT)" {
+            types := new _int64[] { dns_type.ANY, dns_type.A, dns_type.AAAA, dns_type.SRV, dns_type.TXT };
+            for(i : _int64 = 0; i < sizeof(types); i++) { dns.query("hello-world", types[i]); }
+            expect(asked.wait_for(sizeof(types), 2000), "five queries came back");
+            for(i : _int64 = 0; i < sizeof(types); i++) {
+                question := asked.at(i).questions().at(0);
+                expect(asked.at(i).questions().size()).named("one question (" + dns_type.name_of(types[i]) + ")").should_be(1);
+                expect(question.name).named("the name").should_be("hello-world");
+                expect(question.type).named("the type").should_be(types[i]);
+                expect(question.klass).named("the class IN").should_be(1);
+            }
+        }
+
+        test "two questions in one query (A record, two questions; QU question bit)" {
+            questions := new list<dns_question>();
+            questions.add(new dns_question("hello-world", dns_type.A));
+            questions.add(new dns_question("hej.verden", dns_type.A));
+            dns.query(questions);
+            expect(asked.wait_for(1, 2000));
+            expect(asked.at(0).questions().size()).should_be(2);
+            expect(asked.at(0).questions().at(0).name).should_be("hello-world");
+            expect(asked.at(0).questions().at(1).name).should_be("hej.verden");
+            expect(asked.at(0).questions().at(1).type).should_be(dns_type.A);
+        }
+
+        test "an answer comes back as sent: A, AAAA, SRV, TXT, TXT of two strings, two answers" {
+            records := new list<dns_record>();
+            records.add(dns_record.a("hello-world", 120, ip_address.parse("127.0.0.1")));
+            records.add(dns_record.aaaa("hello-world", 120, ip_address.parse("fe80::5ef9:38ff:fe8c:ceaa")));
+            records.add(dns_record.srv("hello-world", 120, 10, 12, 11111, "hello.world.com"));
+            one_text := new list<string>();
+            one_text.add("black box");
+            records.add(dns_record.txt("hello-world", 120, one_text));
+            two_texts := new list<string>();
+            two_texts.add("black");
+            two_texts.add("box");
+            records.add(dns_record.txt("hello-world", 120, two_texts));
+            records.add(dns_record.a("hej.verden", 120, ip_address.parse("127.0.0.2")));
+            dns.respond(records);
+            expect(answered.wait_for(1, 2000), "the response came back");
+            got := answered.at(0).answers();
+            expect(got.size()).named("six answers").should_be(6);
+            expect(got.at(0).to_string()!!).named("A").should_be("hello-world 120 A 127.0.0.1");
+            expect(got.at(1).to_string()!!).named("AAAA").should_be("hello-world 120 AAAA fe80::5ef9:38ff:fe8c:ceaa");
+            expect(got.at(2).to_string()!!).named("SRV").should_be("hello-world 120 SRV 10 12 11111 hello.world.com");
+            expect(got.at(3).texts.at(0)).named("TXT").should_be("black box");
+            expect(got.at(4).texts.size()).named("TXT of two").should_be(2);
+            expect(got.at(4).texts.at(0) + "/" + got.at(4).texts.at(1)).should_be("black/box");
+            expect(got.at(5).to_string()!!).named("the second A").should_be("hej.verden 120 A 127.0.0.2");
+            for(i : _int64 = 0; i < got.size(); i++) {
+                expect_false(mdns_names.is_flush(got.at(i)), "no flush bit on answer " + i);
+                expect(got.at(i).klass).named("class IN").should_be(1);
+            }
+        }
+
+        test "a query is answered from the query handler, as in the Node tests" {
+            dns.on_query { packet, from ->
+                if(packet.questions().at(0).type == dns_type.A) {
+                    reply := new list<dns_record>();
+                    reply.add(dns_record.a(packet.questions().at(0).name, 120, ip_address.parse("127.0.0.1")));
+                    dns.respond(reply);
+                }
+            };
+            dns.query("hello-world", dns_type.A);
+            expect(answered.wait_for(1, 2000), "the answer came");
+            expect(answered.at(0).answers().at(0).to_string()!!).should_be("hello-world 120 A 127.0.0.1");
+        }
+
+        test "cache flush bit: kept on answers and additionals, as set" {
+            message := new dns_message(0, true);
+            message.answer(mdns_names.flush(dns_record.a("foo", 120, ip_address.parse("127.0.0.1"))));
+            message.answer(dns_record.a("foo", 120, ip_address.parse("127.0.0.2")));
+            message.additional_record(mdns_names.flush(dns_record.a("foo", 120, ip_address.parse("127.0.0.3"))));
+            dns.respond(message);
+            expect(answered.wait_for(1, 2000));
+            got := answered.at(0);
+            expect(mdns_names.is_flush(got.answers().at(0)), "the first answer is flushed");
+            expect_false(mdns_names.is_flush(got.answers().at(1)), "the second is not");
+            expect(mdns_names.is_flush(got.additional().at(0)), "the additional is flushed");
+            expect(mdns_names.plain_class(got.answers().at(0).klass)).should_be(1);
+            expect(got.additional().at(0).to_string()!!).should_be("foo 120 A 127.0.0.3");
+        }
+
+        test "Authoritative Answer bit: set on every response, also an empty one" {
+            dns.respond(new list<dns_record>());
+            expect(answered.wait_for(1, 2000));
+            expect(answered.at(0).is_authoritative());
+            expect(answered.at(0).is_response());
+            expect(answered.at(0).answers().size()).should_be(0);
+            expect(answered.at(0).id()).should_be(0);
+        }
+
+        test "where a packet came from: this socket's own port, and the counts" {
+            dns.query("hello-world");
+            expect(asked.wait_for(1, 2000));
+            expect(asked.from_ports.at(0)).should_be(dns.port());
+            expect(asked.from_hosts.at(0)).should_be("127.0.0.1");
+            expect(dns.sent_count).should_be(1);
+            expect(dns.received_count).should_be(1);
+            expect(dns.warnings().size()).should_be(0);
+        }
+
+        test "a packet that is not DNS is a warning, not an end" {
+            mouth := udp_socket.open();
+            mouth.send_text("127.0.0.1", dns.port(), "hi");
+            dns.query("still-alive");
+            expect(asked.wait_for(1, 2000), "the socket still reads after bad bytes");
+            expect(dns.warnings().size()).should_be(1);
+            expect(dns.warnings().at(0)).should_contain("not a DNS message");
+        }
+
+        test "a handler that throws is a warning; the next handler and the next packet still run" {
+            dns.on_query { packet, from -> throw new illegal_state_exception("boom"); };
+            after := new heard_packets();
+            dns.on_query { packet, from -> after.take(packet, from); };
+            dns.query("one");
+            dns.query("two");
+            expect(after.wait_for(2, 2000));
+            expect(dns.warnings().size()).should_be(2);
+            expect(dns.warnings().at(0)).should_contain("boom");
+        }
+    }
+
+    tests "multicast" {
+        net : mock_network_hal;
+        before_each { net = test_network(); }
+
+        test "two sockets on the group hear each other, the sender hears itself, a third on another port does not" {
+            one := mdns_socket.open(5353);
+            two := mdns_socket.open(5353);
+            other := mdns_socket.open(5354);
+            heard_one := new heard_packets();
+            heard_two := new heard_packets();
+            heard_other := new heard_packets();
+            one.on_packet { p, from -> heard_one.take(p, from); };
+            two.on_packet { p, from -> heard_two.take(p, from); };
+            other.on_packet { p, from -> heard_other.take(p, from); };
+            one.query("pi.local", dns_type.A);
+            expect(heard_two.wait_for(1, 2000), "the other socket heard it");
+            expect(heard_one.wait_for(1, 2000), "the sender heard itself (loopback)");
+            expect(heard_two.at(0).questions().at(0).name).should_be("pi.local");
+            expect(heard_two.from_ports.at(0)).should_be(5353);
+            thread.sleep(50);
+            expect(heard_other.size()).named("port 5354 heard nothing").should_be(0);
+            expect(one.group()).should_be("224.0.0.251");
+            expect(one.is_multicast());
+            one.close(); two.close(); other.close();
+        }
+
+        test "a pretend machine at the group answers a question to the group" {
+            everyone := net.udp("224.0.0.251", 5353);
+            everyone.on_datagram {
+                reply := new dns_message(0, true).set_authoritative(true);
+                reply.answer(dns_record.a("pi.local", 120, ip_address.parse("192.0.2.7")));
+                it.respond.bytes(reply.to_bytes());
+            };
+            dns := mdns_socket.open();
+            answers := new heard_packets();
+            dns.on_response { p, from -> answers.take(p, from); };
+            dns.query("pi.local", dns_type.A);
+            expect(answers.wait_for(1, 2000));
+            expect(answers.at(0).answers().at(0).to_string()!!).should_be("pi.local 120 A 192.0.2.7");
+            expect(everyone.received().size()).named("the question reached the group").should_be(1);
+            dns.close();
+        }
+
+        test "a closed socket sends nothing more and leaves its group" {
+            dns := mdns_socket.open();
+            dns.close();
+            expect_throws<socket_exception>() { dns.query("x"); };
+            expect_false(dns.is_open());
+            dns.close();
+        }
+    }
+}
