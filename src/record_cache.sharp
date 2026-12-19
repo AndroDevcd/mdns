@@ -13,7 +13,7 @@ class record_cache {
     private entries : list<cached_record> = new list<cached_record>();
 
     /** keep `record` as heard at `now` (milliseconds); true when something changed (new, or different data) */
-    def add(record: dns_record, now: _int64) : bool {
+    def add(record: dns_record, now: long) : bool {
         lock(self) {
             if(record.ttl == 0) {
                 return drop(record);
@@ -41,7 +41,7 @@ class record_cache {
     }
 
     /** every record of the message that mDNS keeps (answers and additionals); true when something changed */
-    def add_all(message: dns_message, now: _int64) : bool {
+    def add_all(message: dns_message, now: long) : bool {
         changed : bool = false;
         foreach(one in mdns_names.heard_records(message)) {
             if(mdns_names.plain_class(one.klass) != dns_type.IN) { continue; }
@@ -52,14 +52,14 @@ class record_cache {
 
     /** forget `record` (same name, type and data); true when it was there */
     private def drop(record: dns_record) : bool {
-        for(i : _int64 = 0; i < entries.size(); i++) {
+        for(i : long = 0; i < entries.size(); i++) {
             if(mdns_names.same_record(entries.at(i).record, record)) { entries.remove_at(i); return true; }
         }
         return false;
     }
 
     /** the records whose TTL ran out at `now`, removed */
-    def expire(now: _int64) : list<dns_record> {
+    def expire(now: long) : list<dns_record> {
         gone := new list<dns_record>();
         lock(self) {
             keep := new list<cached_record>();
@@ -72,7 +72,7 @@ class record_cache {
     }
 
     /** the records of `name` and `type` (dns_type.ANY: every type) */
-    def find(name: string, type: _int64) : list<dns_record> {
+    def find(name: string, type: long) : list<dns_record> {
         found := new list<dns_record>();
         lock(self) {
             foreach(one in entries) {
@@ -90,12 +90,12 @@ class record_cache {
     }
 
     /** the records of `name` and `type` with more than half their TTL left, their TTL set to what is left: what a query carries */
-    def known_answers(name: string, type: _int64, now: _int64) : list<dns_record> {
+    def known_answers(name: string, type: long, now: long) : list<dns_record> {
         found := new list<dns_record>();
         lock(self) {
             foreach(one in entries) {
                 if(one.record.type != type || !mdns_names.same(one.record.name, name)) { continue; }
-                left : _int64 = one.remaining(now);
+                left : long = one.remaining(now);
                 if(left * 2 <= one.record.ttl) { continue; }
                 // (names read from the wire carry dns_message's escapes; written again they must be plain)
                 copy := dns_record.ptr(mdns_names.plain(one.record.name), left, mdns_names.plain(one.record.target));
@@ -112,12 +112,12 @@ class record_cache {
     }
 
     /** the records of `type` past 80% of their TTL that were not asked about again yet, marked as asked now (section 5.2: refresh before expiry) */
-    def due_for_refresh(type: _int64, now: _int64) : list<dns_record> {
+    def due_for_refresh(type: long, now: long) : list<dns_record> {
         due := new list<dns_record>();
         lock(self) {
             foreach(one in entries) {
                 if(one.record.type != type || one.reasked) { continue; }
-                age : _int64 = now - one.arrived;
+                age : long = now - one.arrived;
                 if(age * 10 >= one.record.ttl * 1000 * 8) { one.reasked = true; due.add(one.record); }
             }
         }
@@ -125,7 +125,7 @@ class record_cache {
     }
 
     /** how many records are kept */
-    def size() : _int64 { lock(self) { return entries.size(); } }
+    def size() : long { lock(self) { return entries.size(); } }
 
     /** forget everything */
     def clear() { lock(self) { entries.clear(); } }
@@ -134,16 +134,16 @@ class record_cache {
 /** one record in the cache: the record, when it arrived (milliseconds since 1970), whether its refresh query went out */
 class cached_record {
     record : dns_record;
-    arrived : _int64;
+    arrived : long;
     reasked : bool = false;
 
-    cached_record(record: dns_record, arrived: _int64) {
+    cached_record(record: dns_record, arrived: long) {
         self->record = record;
         self->arrived = arrived;
     }
 
     /** seconds left of the TTL at `now`; 0 or less: expired */
-    def remaining(now: _int64) : _int64 {
+    def remaining(now: long) : long {
         return record.ttl - (now - arrived) / 1000;
     }
 }

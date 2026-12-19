@@ -62,7 +62,7 @@ class mdns {
     }
 
     /** announce a service of `type` ("_http._tcp") on `port`, named after this machine, with this machine's addresses */
-    static def announce(type: string, port: _int64) : service {
+    static def announce(type: string, port: long) : service {
         return announce(new service(type, port));
     }
 
@@ -70,7 +70,7 @@ class mdns {
      * announce a service described by the block: inside it `name("Pi dashboard")`, `txt("path", "/")`, `host("pi.local")`,
      * `address("192.168.1.20")`, `ttl(120)`, `priority(0)`, `weight(0)` describe the service
      */
-    static def announce(type: string, port: _int64, block: ()()) : service {
+    static def announce(type: string, port: long, block: ()()) : service {
         made := new service(type, port);
         service.building.add(made);
         block();
@@ -90,7 +90,7 @@ class mdns {
     }
 
     /** the services of `type` found in `seconds` seconds (a fraction is fine) */
-    static def browse(type: string, seconds: decimal) : list<service> {
+    static def browse(type: string, seconds: double) : list<service> {
         looking := new browser(socket(), type).start();
         thread.sleep(seconds * 1000);
         found := looking.services();
@@ -100,7 +100,7 @@ class mdns {
 
     /** the services of `type` found in `how_long` */
     static def browse(type: string, how_long: duration) : list<service> {
-        return browse(type, how_long.to_millis() / 1000);
+        return browse(type, how_long.to_millis() / 1000.0);
     }
 
     /** keep looking for services of `type`: `found` runs for each one; the browser that comes back takes on_updated, on_gone and close() */
@@ -121,12 +121,12 @@ class mdns {
     }
 
     /** the same, waiting at most `seconds` */
-    static def resolve(name: string, seconds: decimal) : ip_address? {
+    static def resolve(name: string, seconds: double) : ip_address? {
         return resolver_of_all().resolve(name, seconds * 1000);
     }
 
     /** every address of `name` that answered within `seconds` */
-    static def resolve_all(name: string, seconds: decimal) : list<ip_address> {
+    static def resolve_all(name: string, seconds: double) : list<ip_address> {
         return resolver_of_all().resolve_all(name, seconds * 1000);
     }
 

@@ -7,7 +7,7 @@ import ( std.io, std.net )
  *
  * NAMES. A service instance is "Pi dashboard._http._tcp.local": the instance label (any text up to 63 bytes), the
  * type ("_http._tcp"), the domain ("local"). dns_message reads a label with a space or any byte outside printable
- * ASCII as `\032` (decimal, as dig does) and a dot inside a label as `\.`; it writes labels as raw bytes. This class
+ * ASCII as `\032` (double, as dig does) and a dot inside a label as `\.`; it writes labels as raw bytes. This class
  * turns a name read from the wire back into plain text (`plain`) and compares names without regard to case
  * (`same`). An instance name that holds a dot cannot be written by std.net's writer; it is refused at announce.
  *
@@ -18,24 +18,24 @@ import ( std.io, std.net )
 class mdns_names {
     /** 224.0.0.251, the mDNS group, and 5353, its port */
     static const GROUP : string = "224.0.0.251";
-    static const PORT : _int64 = 5353;
+    static const PORT : long = 5353;
     /** the top bit of a class: cache-flush on a record, unicast-response on a question */
-    static const TOP_BIT : _int64 = 0x8000;
+    static const TOP_BIT : long = 0x8000;
     /** the name every service type is listed under (RFC 6763 section 9) */
     static const ALL_TYPES : string = "_services._dns-sd._udp.local";
 
     /** "Pi\032dashboard._http._tcp.local" as it was read -> "Pi dashboard._http._tcp.local" */
     static def plain(name: string) : string {
         if(io_strings.index_of(name, '\\') < 0) { return name; }
-        bytes : _int8[] = name.data!!;
+        bytes : char[] = name.data!!;
         out := new char_buffer();
-        i : _int64 = 0;
+        i : long = 0;
         while(i < sizeof(bytes)) {
-            ch : _int64 = bytes[i] & 0xFF;
+            ch : long = bytes[i] & 0xFF;
             if(ch != '\\' || i + 1 >= sizeof(bytes)) { out.append_char(ch); i++; continue; }
-            next : _int64 = bytes[i + 1] & 0xFF;
+            next : long = bytes[i + 1] & 0xFF;
             if(next >= '0' && next <= '9' && i + 3 < sizeof(bytes)) {
-                value : _int64 = (next - '0') * 100 + ((bytes[i + 2] & 0xFF) - '0') * 10 + ((bytes[i + 3] & 0xFF) - '0');
+                value : long = (next - '0') * 100 + ((bytes[i + 2] & 0xFF) - '0') * 10 + ((bytes[i + 3] & 0xFF) - '0');
                 out.append_char(value & 0xFF);
                 i = i + 4;
                 continue;
@@ -86,7 +86,7 @@ class mdns_names {
     static def wants_unicast(question: dns_question) : bool { return (question.klass & TOP_BIT) != 0; }
 
     /** the class without its top bit: 1 for the internet */
-    static def plain_class(klass: _int64) : _int64 { return klass & 0x7FFF; }
+    static def plain_class(klass: long) : long { return klass & 0x7FFF; }
 
     /** does the record answer the question? (name, class, and type unless the question asks ANY) */
     static def answers(record: dns_record, question: dns_question) : bool {
@@ -113,11 +113,11 @@ class mdns_names {
         }
         if(a.type == dns_type.TXT) {
             if(a.texts.size() != b.texts.size()) { return false; }
-            for(i : _int64 = 0; i < a.texts.size(); i++) { if(a.texts.at(i) != b.texts.at(i)) { return false; } }
+            for(i : long = 0; i < a.texts.size(); i++) { if(a.texts.at(i) != b.texts.at(i)) { return false; } }
             return true;
         }
         if(sizeof(a.rdata) != sizeof(b.rdata)) { return false; }
-        for(i : _int64 = 0; i < sizeof(a.rdata); i++) { if(a.rdata[i] != b.rdata[i]) { return false; } }
+        for(i : long = 0; i < sizeof(a.rdata); i++) { if(a.rdata[i] != b.rdata[i]) { return false; } }
         return true;
     }
 
@@ -132,10 +132,10 @@ class mdns_names {
     /** a host name from a machine's name: lower case, letters, digits and dashes only, ".local" at the end */
     static def host_of_machine(machine: string) : string {
         out := new char_buffer();
-        bytes : _int8[]? = machine.data;
+        bytes : char[]? = machine.data;
         if(bytes != null) {
-            for(i : _int64 = 0; i < sizeof(bytes!!); i++) {
-                ch : _int64 = bytes!![i] & 0xFF;
+            for(i : long = 0; i < sizeof(bytes!!); i++) {
+                ch : long = bytes!![i] & 0xFF;
                 if(ch >= 'A' && ch <= 'Z') { ch = ch + 32; }
                 if((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') { out.append_char(ch); }
                 else if(ch == ' ' || ch == '_' || ch == '.') { out.append_char('-'); }

@@ -27,41 +27,41 @@ class service {
     /** the domain, always "local" here */
     domain : string = "local";
     /** the TCP or UDP port the service is on */
-    port : _int64;
+    port : long;
     /** the host of the SRV record, "pi.local" */
     host : string = "";
     /** the addresses of the host (version 4 and 6), as announced or as heard */
     addresses : list<ip_address> = new list<ip_address>();
     /** the SRV priority and weight (0 and 0 unless you have several servers) */
-    priority : _int64 = 0;
-    weight : _int64 = 0;
+    priority : long = 0;
+    weight : long = 0;
     /** seconds the SRV and address records may be kept (120) */
-    ttl : _int64 = 120;
+    ttl : long = 120;
     /** seconds the PTR and TXT records may be kept (4500: 75 minutes) */
-    ptr_ttl : _int64 = 4500;
+    ptr_ttl : long = 4500;
     /** the keys of the TXT record, in order (txt(key) gives a value) */
     txt_keys : list<string> = new list<string>();
     /** the values, one per key ("" for a key written without "=") */
     txt_values : list<string> = new list<string>();
     /** when heard by a browser: milliseconds since 1970 of the last record about it */
-    last_heard : _int64 = 0;
+    last_heard : long = 0;
 
     /** (for the responder) 0 made, 1 probing, 2 announced, 3 closed */
-    state : _int64 = 0;
+    state : long = 0;
     /** (for the responder) a conflicting answer arrived while probing */
     conflicted : bool = false;
     /** (for the responder) how many times it was renamed for a conflict */
-    renames : _int64 = 0;
+    renames : long = 0;
     /** (for the responder) the conflict was about the host's address records */
     host_conflicted : bool = false;
-    host_renames : _int64 = 0;
+    host_renames : long = 0;
     /** (for the responder) the responder it was announced by */
     announced_by : responder? = null;
 
     /** (for the block words) the services being described right now, innermost last */
     static building : list<service> = new list<service>();
 
-    service(type: string, port: _int64) {
+    service(type: string, port: long) {
         self->type = type;
         self->port = port;
     }
@@ -74,7 +74,7 @@ class service {
 
     /** the value of `key` in the TXT record; null when there is none */
     def txt(key: string) : string? {
-        for(i : _int64 = 0; i < txt_keys.size(); i++) {
+        for(i : long = 0; i < txt_keys.size(); i++) {
             if(io_strings.equals_ignore_case(txt_keys.at(i), key)) { return txt_values.at(i); }
         }
         return null;
@@ -87,7 +87,7 @@ class service {
 
     /** put key=value into the TXT record (a key that is there gets the new value; keys are not case sensitive) */
     def add_txt(key: string, value: string) : self {
-        for(i : _int64 = 0; i < txt_keys.size(); i++) {
+        for(i : long = 0; i < txt_keys.size(); i++) {
             if(io_strings.equals_ignore_case(txt_keys.at(i), key)) { txt_values.put(i, value); return self; }
         }
         txt_keys.add(key);
@@ -98,7 +98,7 @@ class service {
     /** the TXT record's strings: "path=/", "version=2", a key alone when its value is "" */
     def txt_strings() : list<string> {
         made := new list<string>();
-        for(i : _int64 = 0; i < txt_keys.size(); i++) {
+        for(i : long = 0; i < txt_keys.size(); i++) {
             if(sizeof(txt_values.at(i).data) == 0) { made.add(txt_keys.at(i)); }
             else { made.add(txt_keys.at(i) + "=" + txt_values.at(i)); }
         }
@@ -111,7 +111,7 @@ class service {
         txt_values = new list<string>();
         foreach(one in strings) {
             if(sizeof(one.data) == 0) { continue; }
-            at : _int64 = io_strings.index_of(one, '=');
+            at : long = io_strings.index_of(one, '=');
             if(at < 0) { add_txt(one, ""); }
             else { add_txt(io_strings.slice(one, 0, at), io_strings.slice_from(one, at + 1)); }
         }
@@ -223,10 +223,10 @@ def txt(key: string) { service.describing("txt").add_txt(key, ""); }
 def address(text: string) { service.describing("address").add_address(text); }
 
 /** seconds the SRV and address records may be kept (the default is 120) */
-def ttl(seconds: _int64) { service.describing("ttl").ttl = seconds; }
+def ttl(seconds: long) { service.describing("ttl").ttl = seconds; }
 
 /** the SRV priority (lower is tried first; the default is 0) */
-def priority(value: _int64) { service.describing("priority").priority = value; }
+def priority(value: long) { service.describing("priority").priority = value; }
 
 /** the SRV weight among equal priorities (the default is 0) */
-def weight(value: _int64) { service.describing("weight").weight = value; }
+def weight(value: long) { service.describing("weight").weight = value; }

@@ -79,15 +79,15 @@ tests "mdns.discovery" {
         gone := new heard_services();
         looking := mdns.watch("_http._tcp") { s -> };
         looking.on_gone { s -> gone.take(s); };
-        short := new service("_http._tcp", 8080);
-        short.name = "Brief";
-        short.ttl = 1;
-        short.ptr_ttl = 1;
-        short.add_address("192.0.2.7");
-        mdns.announce(short);
+        brief := new service("_http._tcp", 8080);
+        brief.name = "Brief";
+        brief.ttl = 1;
+        brief.ptr_ttl = 1;
+        brief.add_address("192.0.2.7");
+        mdns.announce(brief);
         expect(looking.records().size() == 0 || true);
         found_in_time : bool = false;
-        waited : _int64 = 0;
+        waited : long = 0;
         while(waited < 2000 && !found_in_time) { found_in_time = looking.services().size() == 1; thread.sleep(5); waited = waited + 5; }
         expect(found_in_time, "found first");
         mdns.responder().announced().at(0).state = 3;           // it stops answering, without a goodbye
@@ -114,7 +114,7 @@ tests "mdns.discovery" {
         looking := mdns.watch("_http._tcp") { s -> };
         looking.on_gone { s -> gone.take(s); };
         thread.sleep(100);
-        before : _int64 = heard.size();
+        before : long = heard.size();
         mdns.close();
         expect(heard.wait_for(before + 1, 2000), "the goodbye went out");
         last := heard.at(heard.size() - 1);

@@ -31,10 +31,10 @@ tests "mdns.socket" {
         }
 
         test "the question of a query: name, type and class, for every type (ANY query, A, AAAA, SRV, TXT)" {
-            types := new _int64[] { dns_type.ANY, dns_type.A, dns_type.AAAA, dns_type.SRV, dns_type.TXT };
-            for(i : _int64 = 0; i < sizeof(types); i++) { dns.query("hello-world", types[i]); }
+            types := new long[] { dns_type.ANY, dns_type.A, dns_type.AAAA, dns_type.SRV, dns_type.TXT };
+            for(i : long = 0; i < sizeof(types); i++) { dns.query("hello-world", types[i]); }
             expect(asked.wait_for(sizeof(types), 2000), "five queries came back");
-            for(i : _int64 = 0; i < sizeof(types); i++) {
+            for(i : long = 0; i < sizeof(types); i++) {
                 question := asked.at(i).questions().at(0);
                 expect(asked.at(i).questions().size()).named("one question (" + dns_type.name_of(types[i]) + ")").should_be(1);
                 expect(question.name).named("the name").should_be("hello-world");
@@ -79,7 +79,7 @@ tests "mdns.socket" {
             expect(got.at(4).texts.size()).named("TXT of two").should_be(2);
             expect(got.at(4).texts.at(0) + "/" + got.at(4).texts.at(1)).should_be("black/box");
             expect(got.at(5).to_string()!!).named("the second A").should_be("hej.verden 120 A 127.0.0.2");
-            for(i : _int64 = 0; i < got.size(); i++) {
+            for(i : long = 0; i < got.size(); i++) {
                 expect_false(mdns_names.is_flush(got.at(i)), "no flush bit on answer " + i);
                 expect(got.at(i).klass).named("class IN").should_be(1);
             }

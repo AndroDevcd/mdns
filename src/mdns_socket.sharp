@@ -28,7 +28,7 @@ import ( std.io, std.net )
 class mdns_socket {
     private wire : udp_socket;
     private group_host : string;
-    private group_port : _int64;
+    private group_port : long;
     private multicast : bool;
     private queries : list<packet_handler> = new list<packet_handler>();
     private responses : list<packet_handler> = new list<packet_handler>();
@@ -37,11 +37,11 @@ class mdns_socket {
     private live : bool = true;
     private pump : thread? = null;
     /** how many packets were received and read as DNS messages */
-    received_count : _int64 = 0;
+    received_count : long = 0;
     /** how many were sent */
-    sent_count : _int64 = 0;
+    sent_count : long = 0;
 
-    private mdns_socket(wire: udp_socket, group_host: string, group_port: _int64, multicast: bool) {
+    private mdns_socket(wire: udp_socket, group_host: string, group_port: long, multicast: bool) {
         self->wire = wire;
         self->group_host = group_host;
         self->group_port = group_port;
@@ -54,7 +54,7 @@ class mdns_socket {
     }
 
     /** the same on another port (0: any free one) */
-    static def open(port: _int64) : mdns_socket {
+    static def open(port: long) : mdns_socket {
         wire := udp_socket.bind_shared(port);
         try {
             wire.join_multicast(mdns_names.GROUP);
@@ -70,7 +70,7 @@ class mdns_socket {
     }
 
     /** no multicast: a socket on `port` (0: any free one) whose query() and respond() go to `host` on that same port */
-    static def unicast(host: string, port: _int64) : mdns_socket {
+    static def unicast(host: string, port: long) : mdns_socket {
         wire := udp_socket.bind_shared(port);
         made := new mdns_socket(wire, host, wire.port(), false);
         made.start();
@@ -85,7 +85,7 @@ class mdns_socket {
     }
 
     /** the port this socket has */
-    def port() : _int64 { return wire.port(); }
+    def port() : long { return wire.port(); }
 
     /** where query() and respond() go: "224.0.0.251" (or the host of a unicast socket) */
     def group() : string { return group_host; }
@@ -94,7 +94,7 @@ class mdns_socket {
     def is_multicast() : bool { return multicast; }
 
     /** how many routers a datagram may cross (255 at open) */
-    def multicast_ttl(hops: _int64) : self { wire.set_multicast_ttl(hops); return self; }
+    def multicast_ttl(hops: long) : self { wire.set_multicast_ttl(hops); return self; }
 
     /** whether this socket hears what it sends itself (on at open) */
     def loopback(on: bool) : self { wire.set_multicast_loop(on); return self; }
@@ -125,53 +125,53 @@ class mdns_socket {
     // ---------------------------------------------------------------- sending
 
     /** the message to the group (or the unicast host); the bytes sent */
-    def send(message: dns_message) : _int64 {
+    def send(message: dns_message) : long {
         return send(message, group_host, group_port);
     }
 
     /** the message to `port` of `host` */
-    def send(message: dns_message, host: string, port: _int64) : _int64 {
+    def send(message: dns_message, host: string, port: long) : long {
         if(!live) { throw new socket_exception("the mdns socket is closed"); }
-        sent : _int64 = wire.send(host, port, message.to_bytes());
+        sent : long = wire.send(host, port, message.to_bytes());
         lock(self) { sent_count++; }
         return sent;
     }
 
     /** a query with one question: `name` of `type` (dns_type.A, PTR, SRV, TXT, ANY ...) */
-    def query(name: string, type: _int64) : _int64 {
+    def query(name: string, type: long) : long {
         asked := new list<dns_question>();
         asked.add(new dns_question(name, type));
         return query(asked);
     }
 
     /** a query for ANY record of `name` */
-    def query(name: string) : _int64 { return query(name, dns_type.ANY); }
+    def query(name: string) : long { return query(name, dns_type.ANY); }
 
     /** a query with these questions */
-    def query(questions: list<dns_question>) : _int64 {
+    def query(questions: list<dns_question>) : long {
         message := new dns_message(0, false);
         foreach(one in questions) { message.ask(one); }
         return query(message);
     }
 
     /** a query message as it stands (id 0 and no flags are what mDNS sends; a legacy query keeps what you set) */
-    def query(message: dns_message) : _int64 { return send(message); }
+    def query(message: dns_message) : long { return send(message); }
 
     /** a response with these answers, QR and AA set, to the group */
-    def respond(answers: list<dns_record>) : _int64 {
+    def respond(answers: list<dns_record>) : long {
         message := new dns_message(0, true);
         foreach(one in answers) { message.answer(one); }
         return respond(message);
     }
 
     /** a response message as it stands, with AA set (multicast-dns sets it on every response) */
-    def respond(message: dns_message) : _int64 {
+    def respond(message: dns_message) : long {
         message.set_authoritative(true);
         return send(message);
     }
 
     /** a response to one asker (a legacy unicast query, or a question with the unicast-response bit) */
-    def respond(message: dns_message, host: string, port: _int64) : _int64 {
+    def respond(message: dns_message, host: string, port: long) : long {
         message.set_authoritative(true);
         return send(message, host, port);
     }

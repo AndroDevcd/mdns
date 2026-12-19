@@ -31,13 +31,13 @@ class responder {
     private socket : mdns_socket;
     private services : list<service> = new list<service>();
     /** milliseconds between probes (250) and between announcements (1000) */
-    probe_wait : _int64 = 250;
-    announce_wait : _int64 = 1000;
+    probe_wait : long = 250;
+    announce_wait : long = 1000;
     /** how many probes (3) and announcements (2) */
-    probes : _int64 = 3;
-    announcements : _int64 = 2;
+    probes : long = 3;
+    announcements : long = 2;
     /** how many queries were answered */
-    answered_count : _int64 = 0;
+    answered_count : long = 0;
 
     responder(socket: mdns_socket) {
         self->socket = socket;
@@ -117,7 +117,7 @@ class responder {
                 rename(what);
                 continue;
             }
-            for(i : _int64 = 0; i < announcements && socket.is_open(); i++) {
+            for(i : long = 0; i < announcements && socket.is_open(); i++) {
                 if(i > 0) { thread.sleep(announce_wait); }
                 if(what.state != 1) { return; }
                 try { socket.respond(what.records(true)); } catch(ignored: throwable) { }
@@ -127,7 +127,7 @@ class responder {
     }
 
     private def probe(what: service) {
-        for(i : _int64 = 0; i < probes && what.state == 1 && socket.is_open(); i++) {
+        for(i : long = 0; i < probes && what.state == 1 && socket.is_open(); i++) {
             if(i > 0) { thread.sleep(probe_wait); }
             if(what.conflicted) { return; }
             query := new dns_message(0, false);
@@ -142,16 +142,16 @@ class responder {
     /** "Pi dashboard" -> "Pi dashboard (2)" -> "Pi dashboard (3)" ...; a host conflict: "pi.local" -> "pi-2.local" */
     private def rename(what: service) {
         what.renames++;
-        number : _int64 = what.renames + 1;
+        number : long = what.renames + 1;
         base_name : string = what.name;
-        open : _int64 = io_strings.last_index_of(base_name, '(');
+        open : long = io_strings.last_index_of(base_name, '(');
         if(what.renames > 1 && open > 1 && io_strings.ends_with(base_name, ")")) { base_name = io_strings.trim(io_strings.slice(base_name, 0, open)); }
         what.name = base_name + " (" + number + ")";
         if(what.host_conflicted) {
             what.host_conflicted = false;
             plain : string = what.host;
             if(io_strings.ends_with(io_strings.to_lower(plain), ".local")) { plain = io_strings.slice(plain, 0, sizeof(plain.data) - 6); }
-            dash : _int64 = io_strings.last_index_of(plain, '-');
+            dash : long = io_strings.last_index_of(plain, '-');
             if(what.host_renames > 0 && dash > 0) { plain = io_strings.slice(plain, 0, dash); }
             what.host_renames++;
             what.host = plain + "-" + (what.host_renames + 1) + ".local";
@@ -231,7 +231,7 @@ class responder {
 
     /** the records of our services that answer `question`, and the additionals that go with them */
     private def answers_to(question: dns_question, mine: list<service>, answers: list<dns_record>, extras: list<dns_record>) {
-        type : _int64 = question.type;
+        type : long = question.type;
         foreach(one in mine) {
             records := one.records(true);
             if(mdns_names.same(question.name, mdns_names.ALL_TYPES) && (type == dns_type.PTR || type == dns_type.ANY)) {

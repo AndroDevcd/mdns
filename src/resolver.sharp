@@ -24,18 +24,18 @@ class resolver {
     }
 
     /** the first version 4 address of `name` to answer within `millis` milliseconds; null when none did */
-    def resolve(name: string, millis: decimal) : ip_address? {
+    def resolve(name: string, millis: double) : ip_address? {
         all := resolve_all(name, millis, true);
         if(all.size() == 0) { return null; }
         return all.at(0);
     }
 
     /** every address (version 4 and 6) of `name` that answered within `millis` milliseconds */
-    def resolve_all(name: string, millis: decimal) : list<ip_address> {
+    def resolve_all(name: string, millis: double) : list<ip_address> {
         return resolve_all(name, millis, false);
     }
 
-    private def resolve_all(name: string, millis: decimal, first_only: bool) : list<ip_address> {
+    private def resolve_all(name: string, millis: double, first_only: bool) : list<ip_address> {
         full : string = mdns_names.in_local(name);
         slot := new lookup(full);
         lock(self) { pending.add(slot); }
@@ -43,8 +43,8 @@ class resolver {
         message.ask(new dns_question(full, dns_type.A));
         message.ask(new dns_question(full, dns_type.AAAA));
         try { socket.send(message); } catch(ignored: throwable) { }
-        started : _int64 = utc_mills().value;
-        while(utc_mills().value - started < millis && live) {
+        started : long = utc_mills();
+        while(utc_mills() - started < millis && live) {
             if(first_only && slot.found.size() > 0) { break; }
             thread.sleep(5);
         }
@@ -69,7 +69,7 @@ class resolver {
                         // version 4 addresses first, in the order heard: the first is what resolve() answers
                         if(!record.address!!.is_v4()) { one.found.add(record.address!!); }
                         else {
-                            v4s : _int64 = 0;
+                            v4s : long = 0;
                             foreach(had in one.found) { if(had.is_v4()) { v4s++; } }
                             one.found.insert(v4s, record.address!!);
                         }

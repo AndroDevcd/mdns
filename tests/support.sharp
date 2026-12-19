@@ -11,7 +11,7 @@ import ( std.io, std.net, mdns )
 class heard_packets {
     messages : list<dns_message> = new list<dns_message>();
     from_hosts : list<string> = new list<string>();
-    from_ports : list<_int64> = new list<_int64>();
+    from_ports : list<long> = new list<long>();
 
     def take(message: dns_message, from: datagram) {
         lock(self) {
@@ -21,12 +21,12 @@ class heard_packets {
         }
     }
 
-    def size() : _int64 { lock(self) { return messages.size(); } }
-    def at(index: _int64) : dns_message { lock(self) { return messages.at(index); } }
+    def size() : long { lock(self) { return messages.size(); } }
+    def at(index: long) : dns_message { lock(self) { return messages.at(index); } }
 
     /** wait until `count` packets came, at most `millis`; true when they did */
-    def wait_for(count: _int64, millis: _int64) : bool {
-        waited : _int64 = 0;
+    def wait_for(count: long, millis: long) : bool {
+        waited : long = 0;
         while(waited < millis) {
             if(size() >= count) { return true; }
             thread.sleep(5);
@@ -41,11 +41,11 @@ class heard_services {
     all : list<service> = new list<service>();
 
     def take(one: service) { lock(self) { all.add(one); } }
-    def size() : _int64 { lock(self) { return all.size(); } }
-    def at(index: _int64) : service { lock(self) { return all.at(index); } }
+    def size() : long { lock(self) { return all.size(); } }
+    def at(index: long) : service { lock(self) { return all.at(index); } }
 
-    def wait_for(count: _int64, millis: _int64) : bool {
-        waited : _int64 = 0;
+    def wait_for(count: long, millis: long) : bool {
+        waited : long = 0;
         while(waited < millis) {
             if(size() >= count) { return true; }
             thread.sleep(5);
@@ -57,35 +57,35 @@ class heard_services {
     def names() : string {
         out := new char_buffer();
         lock(self) {
-            for(i : _int64 = 0; i < all.size(); i++) { if(i > 0) { out.append(", "); } out.append(all.at(i).name); }
+            for(i : long = 0; i < all.size(); i++) { if(i > 0) { out.append(", "); } out.append(all.at(i).name); }
         }
         return out.build();
     }
 }
 
 /** a message as hex, two digits per byte, no spaces */
-def hex_of(bytes: _int8[]) : string {
+def hex_of(bytes: char[]) : string {
     digits : string = "0123456789abcdef";
     out := new char_buffer();
-    for(i : _int64 = 0; i < sizeof(bytes); i++) {
-        value : _int64 = bytes[i] & 0xFF;
+    for(i : long = 0; i < sizeof(bytes); i++) {
+        value : long = bytes[i] & 0xFF;
         out.append_char(digits.data!![value >> 4]).append_char(digits.data!![value & 0xF]);
     }
     return out.build();
 }
 
 /** the first `count` bytes of a message as hex */
-def hex_head(bytes: _int8[], count: _int64) : string {
+def hex_head(bytes: char[], count: long) : string {
     if(count > sizeof(bytes)) { count = sizeof(bytes); }
-    head := new _int8[count];
-    for(i : _int64 = 0; i < count; i++) { head[i] = bytes[i]; }
+    head := new char[count];
+    for(i : long = 0; i < count; i++) { head[i] = bytes[i]; }
     return hex_of(head);
 }
 
 /** the records of a message as one text, one record per line, the way dns_record writes itself, names made plain */
 def listed(records: list<dns_record>) : string {
     out := new char_buffer();
-    for(i : _int64 = 0; i < records.size(); i++) {
+    for(i : long = 0; i < records.size(); i++) {
         if(i > 0) { out.append("\n"); }
         out.append(mdns_names.plain(records.at(i).to_string()!!));
     }
@@ -93,7 +93,7 @@ def listed(records: list<dns_record>) : string {
 }
 
 /** the first record of `type` in the list, or null */
-def first_of(records: list<dns_record>, type: _int64) : dns_record? {
+def first_of(records: list<dns_record>, type: long) : dns_record? {
     foreach(one in records) { if(one.type == type) { return one; } }
     return null;
 }

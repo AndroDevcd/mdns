@@ -34,13 +34,13 @@ class browser {
     private live : bool = false;
     private started : bool = false;
     /** the first query goes out after a random wait between these two (milliseconds; RFC: 20 to 120) */
-    first_wait_low : _int64 = 20;
-    first_wait_high : _int64 = 120;
+    first_wait_low : long = 20;
+    first_wait_high : long = 120;
     /** the wait after the first query (1000), doubled each time up to the most (3600000: an hour) */
-    interval : _int64 = 1000;
-    most_interval : _int64 = 3600000;
+    interval : long = 1000;
+    most_interval : long = 3600000;
     /** how many queries were sent */
-    query_count : _int64 = 0;
+    query_count : long = 0;
 
     /** a browser of `type` on `socket`; add the handlers, then start() it (mdns.watch does both) */
     browser(socket: mdns_socket, type: string) {
@@ -89,7 +89,7 @@ class browser {
 
     /** one query for the type's PTR records now, with the known answers */
     def query_now() {
-        now : _int64 = utc_mills().value;
+        now : long = utc_mills();
         message := new dns_message(0, false);
         message.ask(new dns_question(type_name, dns_type.PTR));
         foreach(record in cache.known_answers(type_name, dns_type.PTR, now)) { message.answer(record); }
@@ -103,12 +103,12 @@ class browser {
 
     /** (the thread) the query schedule, the cache's expiry and refreshes */
     def pump_loop() {
-        wait : _int64 = first_wait_low;
-        if(first_wait_high > first_wait_low) { wait = rand_int(first_wait_low, first_wait_high).value; }
-        next_query : _int64 = utc_mills().value + wait;
-        gap : _int64 = interval;
+        wait : long = first_wait_low;
+        if(first_wait_high > first_wait_low) { wait = rand_int(first_wait_low, first_wait_high); }
+        next_query : long = utc_mills() + wait;
+        gap : long = interval;
         while(live && socket.is_open()) {
-            now : _int64 = utc_mills().value;
+            now : long = utc_mills();
             if(now >= next_query) {
                 query_now();
                 next_query = now + gap;
@@ -123,7 +123,7 @@ class browser {
     }
 
     /** records past 80% of their TTL are asked for again (the PTRs by the type, the rest by their name) */
-    private def refresh(now: _int64) {
+    private def refresh(now: long) {
         due := new list<dns_record>();
         due.add_all(cache.due_for_refresh(dns_type.PTR, now));
         due.add_all(cache.due_for_refresh(dns_type.SRV, now));
@@ -138,14 +138,14 @@ class browser {
     /** a response came: into the cache, then the services are built again */
     private def heard(packet: dns_message) {
         if(!live) { return; }
-        now : _int64 = utc_mills().value;
+        now : long = utc_mills();
         if(!cache.add_all(packet, now)) { return; }
         rebuild();
     }
 
     /** the services as the cache has them now; found / updated / gone against what was known */
     private def rebuild() {
-        now : _int64 = utc_mills().value;
+        now : long = utc_mills();
         current := new list<service>();
         missing := new list<string>();
         foreach(pointer in cache.find(type_name, dns_type.PTR)) {
@@ -200,17 +200,17 @@ class browser {
     private static def same_details(a: service, b: service) : bool {
         if(a.port != b.port || !mdns_names.same(a.host, b.host) || a.priority != b.priority || a.weight != b.weight) { return false; }
         if(a.txt_keys.size() != b.txt_keys.size() || a.addresses.size() != b.addresses.size()) { return false; }
-        for(i : _int64 = 0; i < a.txt_keys.size(); i++) {
+        for(i : long = 0; i < a.txt_keys.size(); i++) {
             if(a.txt_keys.at(i) != b.txt_keys.at(i) || a.txt_values.at(i) != b.txt_values.at(i)) { return false; }
         }
-        for(i : _int64 = 0; i < a.addresses.size(); i++) { if(!a.addresses.at(i).equals(b.addresses.at(i))) { return false; } }
+        for(i : long = 0; i < a.addresses.size(); i++) { if(!a.addresses.at(i).equals(b.addresses.at(i))) { return false; } }
         return true;
     }
 
     /** a PTR whose SRV or TXT did not come along: ask for them once */
     private def ask_for_missing(names: list<string>) {
         message := new dns_message(0, false);
-        count : _int64 = 0;
+        count : long = 0;
         lock(self) {
             foreach(fqdn in names) {
                 key : string = io_strings.to_lower(fqdn);

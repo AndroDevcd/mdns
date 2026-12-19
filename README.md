@@ -17,9 +17,7 @@ hone install github.com/androdevcd/mdns
 import ( mdns )
 ```
 
-Needs Sharp **0.7.7** or newer: it uses `udp_socket.bind_shared`, `join_multicast` and the other multicast words that
-came into `std.net` with that version. Until 0.7.7 is released, build against the repository's library:
-`sharpc -P . -tests -run -stdlib <Sharp repository>/stdlib`.
+Needs Sharp **0.8.0** or newer.
 
 ## Use
 

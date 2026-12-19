@@ -16,8 +16,8 @@ def packets_of(group: mock_udp_server) : list<dns_message> {
 }
 
 /** wait until the pretend group caught `count` datagrams, at most `millis` */
-def group_waits(group: mock_udp_server, count: _int64, millis: _int64) : bool {
-    waited : _int64 = 0;
+def group_waits(group: mock_udp_server, count: long, millis: long) : bool {
+    waited : long = 0;
     while(waited < millis) {
         if(group.received().size() >= count) { return true; }
         thread.sleep(5);
@@ -80,7 +80,7 @@ _services._dns-sd._udp.local 4500 PTR _http._tcp.local`);
         test "rfc6762 section 8.1: three probes, each asking ANY for the instance and the host with the unicast bit, the records in the authority section" {
             quick(mdns.responder()).announce_now(dashboard());
             packets := packets_of(group);
-            for(i : _int64 = 0; i < 3; i++) {
+            for(i : long = 0; i < 3; i++) {
                 probe := packets.at(i);
                 expect_false(probe.is_response(), "probe " + i + " is a query");
                 expect(probe.questions().size()).named("two questions in probe " + i).should_be(2);
@@ -114,7 +114,7 @@ _services._dns-sd._udp.local 4500 PTR _http._tcp.local`);
             packets := packets_of(group);
             goodbye := packets.at(packets.size() - 1);
             expect(goodbye.answers().size()).should_be(5);
-            for(i : _int64 = 0; i < 5; i++) { expect(goodbye.answers().at(i).ttl).named("TTL of record " + i).should_be(0); }
+            for(i : long = 0; i < 5; i++) { expect(goodbye.answers().at(i).ttl).named("TTL of record " + i).should_be(0); }
             expect_false(announced.is_announced());
             expect(mdns.responder().announced().size()).should_be(0);
         }
@@ -213,7 +213,7 @@ _services._dns-sd._udp.local 4500 PTR _http._tcp.local`);
         before_each { quick(mdns.responder()).announce_now(dashboard()); }
 
         test "rfc6762 section 6: a PTR question for the type is answered to the group with the PTR, and SRV, TXT, A as additionals" {
-            before : _int64 = group.received().size();
+            before : long = group.received().size();
             asker := mdns_socket.open();
             heard := new heard_packets();
             asker.on_response { p, from -> heard.take(p, from); };
@@ -231,7 +231,7 @@ pi.local 120 A 192.0.2.7`);
 
         test "every question that is ours is answered, in rows: SRV, TXT, A, ANY of the instance, the type listing; one that is not is not" {
             names := new string[] { "Pi dashboard._http._tcp.local", "Pi dashboard._http._tcp.local", "pi.local", "Pi dashboard._http._tcp.local", "_services._dns-sd._udp.local", "other.local" };
-            types := new _int64[] { dns_type.SRV, dns_type.TXT, dns_type.A, dns_type.ANY, dns_type.PTR, dns_type.A };
+            types := new long[] { dns_type.SRV, dns_type.TXT, dns_type.A, dns_type.ANY, dns_type.PTR, dns_type.A };
             wanted := new string[] {
                 "Pi dashboard._http._tcp.local 120 SRV 0 0 8080 pi.local",
                 `Pi dashboard._http._tcp.local 4500 TXT "path=/paper=A4"`,
@@ -244,8 +244,8 @@ Pi dashboard._http._tcp.local 4500 TXT "path=/paper=A4"`,
             heard := new heard_packets();
             asker.on_response { p, from -> heard.take(p, from); };
             failures := new list<string>();
-            answered : _int64 = 0;
-            for(i : _int64 = 0; i < sizeof(names); i++) {
+            answered : long = 0;
+            for(i : long = 0; i < sizeof(names); i++) {
                 asker.query(names[i], types[i]);
                 if(wanted[i] == "") {
                     thread.sleep(60);
@@ -280,7 +280,7 @@ Pi dashboard._http._tcp.local 4500 TXT "path=/paper=A4"`,
         }
 
         test "rfc6762 section 6.7: a legacy unicast query (another port) is answered to the asker alone, with its id, its question, TTLs of at most 10" {
-            before : _int64 = group.received().size();
+            before : long = group.received().size();
             legacy := udp_socket.open().set_timeout(2000);
             asked := dns_message.query(4660, "Pi dashboard._http._tcp.local", dns_type.SRV, false);
             legacy.send("224.0.0.251", 5353, asked.to_bytes());
@@ -299,7 +299,7 @@ Pi dashboard._http._tcp.local 4500 TXT "path=/paper=A4"`,
             // (the asker shares port 5353 with the responder's own socket; a unicast datagram to 127.0.0.1:5353 reaches the
             // first socket bound there - the responder's - as a system would pick one of them. So the answer is seen on
             // the shared socket, and the group sees only the question.)
-            before : _int64 = group.received().size();
+            before : long = group.received().size();
             unicast_answers := new heard_packets();
             // (the shared socket also hears its own announcements through the group; only the A answer is wanted)
             mdns.socket().on_response { p, from -> if(p.answers().size() == 1 && p.answers().at(0).type == dns_type.A) { unicast_answers.take(p, from); } };
@@ -321,7 +321,7 @@ Pi dashboard._http._tcp.local 4500 TXT "path=/paper=A4"`,
             inputs := new string[] { "Pi\\032dashboard._http._tcp.local", "a\\.b", "back\\\\slash", "plain.local", "caf\\195\\169" };
             wanted := new string[] { "Pi dashboard._http._tcp.local", "a.b", "back\\slash", "plain.local", "café" };
             failures := new list<string>();
-            for(i : _int64 = 0; i < sizeof(inputs); i++) {
+            for(i : long = 0; i < sizeof(inputs); i++) {
                 got : string = mdns_names.plain(inputs[i]);
                 if(got != wanted[i]) { failures.add(inputs[i] + " -> " + got + " (wanted " + wanted[i] + ")"); }
             }
@@ -369,7 +369,7 @@ Pi dashboard._http._tcp.local 4500 TXT "path=/paper=A4"`,
     tests "cache" {
         test "add, refresh, flush of older records, goodbye, expiry, known answers, in one story" {
             cache := new record_cache();
-            now : _int64 = 1000000;
+            now : long = 1000000;
             ptr := dns_record.ptr("_http._tcp.local", 100, "a._http._tcp.local");
             expect(cache.add(ptr, now), "new");
             expect_false(cache.add(dns_record.ptr("_http._tcp.local", 100, "a._http._tcp.local"), now), "the same again: refreshed, not changed");
