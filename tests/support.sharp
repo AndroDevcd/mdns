@@ -24,10 +24,10 @@ class heard_packets {
     def size() : long { lock(self) { return messages.size(); } }
     def at(index: long) : dns_message { lock(self) { return messages.at(index); } }
 
-    /** wait until `count` packets came, at most `millis`; true when they did */
-    def wait_for(count: long, millis: long) : bool {
+    /** wait until `count` packets came, at most `mills`; true when they did */
+    def wait_for(count: long, mills: long) : bool {
         waited : long = 0;
-        while(waited < millis) {
+        while(waited < mills) {
             if(size() >= count) { return true; }
             thread.sleep(5);
             waited = waited + 5;
@@ -44,9 +44,9 @@ class heard_services {
     def size() : long { lock(self) { return all.size(); } }
     def at(index: long) : service { lock(self) { return all.at(index); } }
 
-    def wait_for(count: long, millis: long) : bool {
+    def wait_for(count: long, mills: long) : bool {
         waited : long = 0;
-        while(waited < millis) {
+        while(waited < mills) {
             if(size() >= count) { return true; }
             thread.sleep(5);
             waited = waited + 5;

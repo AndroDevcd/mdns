@@ -23,19 +23,19 @@ class resolver {
         socket.on_response { packet, from -> heard(packet); };
     }
 
-    /** the first version 4 address of `name` to answer within `millis` milliseconds; null when none did */
-    def resolve(name: string, millis: double) : ip_address? {
-        all := resolve_all(name, millis, true);
+    /** the first version 4 address of `name` to answer within `mills` milliseconds; null when none did */
+    def resolve(name: string, mills: double) : ip_address? {
+        all := resolve_all(name, mills, true);
         if(all.size() == 0) { return null; }
         return all.at(0);
     }
 
-    /** every address (version 4 and 6) of `name` that answered within `millis` milliseconds */
-    def resolve_all(name: string, millis: double) : list<ip_address> {
-        return resolve_all(name, millis, false);
+    /** every address (version 4 and 6) of `name` that answered within `mills` milliseconds */
+    def resolve_all(name: string, mills: double) : list<ip_address> {
+        return resolve_all(name, mills, false);
     }
 
-    private def resolve_all(name: string, millis: double, first_only: bool) : list<ip_address> {
+    private def resolve_all(name: string, mills: double, first_only: bool) : list<ip_address> {
         full : string = mdns_names.in_local(name);
         slot := new lookup(full);
         lock(self) { pending.add(slot); }
@@ -44,7 +44,7 @@ class resolver {
         message.ask(new dns_question(full, dns_type.AAAA));
         try { socket.send(message); } catch(ignored: throwable) { }
         started : long = utc_mills();
-        while(utc_mills() - started < millis && live) {
+        while(utc_mills() - started < mills && live) {
             if(first_only && slot.found.size() > 0) { break; }
             thread.sleep(5);
         }

@@ -15,10 +15,10 @@ def packets_of(group: mock_udp_server) : list<dns_message> {
     return all;
 }
 
-/** wait until the pretend group caught `count` datagrams, at most `millis` */
-def group_waits(group: mock_udp_server, count: long, millis: long) : bool {
+/** wait until the pretend group caught `count` datagrams, at most `mills` */
+def group_waits(group: mock_udp_server, count: long, mills: long) : bool {
     waited : long = 0;
-    while(waited < millis) {
+    while(waited < mills) {
         if(group.received().size() >= count) { return true; }
         thread.sleep(5);
         waited = waited + 5;

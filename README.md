@@ -17,7 +17,7 @@ hone install github.com/androdevcd/mdns
 import ( mdns )
 ```
 
-Needs Sharp **0.8.0** or newer.
+Needs Sharp **0.8.1** or newer.
 
 ## Use
 

@@ -33,7 +33,7 @@ tests "mdns.discovery" {
 
     test "browse with a duration, and of a type nobody has: an empty list" {
         mdns.announce("_ipp._tcp", 631) { name("Printer"); address("192.0.2.9"); };
-        expect(mdns.browse("_ipp._tcp", duration.of_millis(300)).size()).should_be(1);
+        expect(mdns.browse("_ipp._tcp", duration.of_mills(300)).size()).should_be(1);
         expect(mdns.browse("_nothing._udp", 0.2).size()).should_be(0);
     }
 

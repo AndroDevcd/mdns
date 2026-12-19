@@ -100,7 +100,7 @@ class mdns {
 
     /** the services of `type` found in `how_long` */
     static def browse(type: string, how_long: duration) : list<service> {
-        return browse(type, how_long.to_millis() / 1000.0);
+        return browse(type, how_long.to_mills() / 1000.0);
     }
 
     /** keep looking for services of `type`: `found` runs for each one; the browser that comes back takes on_updated, on_gone and close() */
